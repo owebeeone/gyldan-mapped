@@ -48,45 +48,92 @@ journals.
   and gyldan-shared takes it. Where a call here must be made by the holder
   of that lock, the requirement says so and the caller holds it for the
   call.
+- **MAP-7.** It supplies the catalogue's kind-header readers for segment and
+  root files (CAT-23). The segment reader reports closure and the recorded
+  CRC-32C from a valid seal; an invalid seal means unsealed (MAP-24). Root
+  files remain written. These observations do not replace body verification
+  (MAP-41).
+- **MAP-8.** Every root and segment file carries the catalogue's logical
+  database UUID, its own file UUID, its owning handle/unit UUID and the list
+  of that handle's direct parent UUIDs. The creator supplies the same
+  ancestry for every file of the handle, including replacements. Root
+  ancestry is empty, and the root's unit UUID may equal the database UUID.
+  A first-build child has exactly one parent in the same logical database;
+  multiple-parent handle inheritance is deferred, while the representation
+  is already a list. Catalogue validation rejects self or indirect ancestry
+  cycles and conflicting parent lists. These entries are handle identities,
+  not dependencies between segment files or their object pointers. Their
+  common-header bytes stay immutable after naming (CAT-64).
 
 ### Segment files
 
 - **MAP-10.** A segment is one file. It starts with the common header of
   gyldan-catalog, with the kind `segment`, followed by the segment's own
   header.
-- **MAP-11.** The segment's own header holds its number, its tier, its size,
-  a checksum of those three (MAP-87), and its seal.
-- **MAP-12.** A segment's file is made whole, at a fixed size, with its
-  storage allocated (FILES-43 of gyldan-files), and is never moved,
-  lengthened or shortened. A full disk is therefore an error from making the
+- **MAP-11.** The segment's own header holds its number, its tier, its
+  original capacity, a checksum of those three (MAP-87), and its seal.
+- **MAP-12.** A segment's file is made whole at its original capacity, with
+  its storage allocated (FILES-43 of gyldan-files). Its capacity never changes,
+  the file is not moved, and its physical length stays fixed for its whole
+  life, including after sealing. No segment EOF trim is in the first build.
+  A full disk is therefore an error from making the
   file, and never a fault when the segment's memory is later written. Only
   on a file system that cannot allocate storage ahead can a later write fail
   for want of space, as FILES-43 says.
-- **MAP-13.** A segment's number, tier and size are fixed for its life. A
+  Creation initializes required headers and relies on the files provider's
+  zero-readable unwritten storage; it does not write zeros across the unused
+  body. Creating or opening mappings, retaining a file after rollback and
+  reusing it do not scan, clear, prefetch or prefault unused body pages.
+  Allocations initialize their actual ranges under GEN-31/34. Required seal
+  creation and first-use checksum verification still read their defined
+  extents; they are explicit integrity work, not eager page population.
+- **MAP-13.** A segment's number, tier and original capacity are fixed for
+  its life. Its physical EOF stays at that capacity. A
   number stays bound to its segment for as long as the open lasts, even
   while the segment is unmapped: the same segment can be mapped again, at
-  another address if need be, and no other segment can take its number. The
-  one exception that may be made is for a segment no published transaction
-  has allocated into, which open decision 2 of gyldan-generations may have
-  made again at another size (MAP-20).
+  another address if need be, and no other segment can take its number.
+  Abandoning a transaction retains its files for reuse at the same size;
+  it does not recreate them at another size.
 - **MAP-14.** Segment numbers belong to one segment space (MAP-53) in one
   open of a database. The same database can be opened more than once in a
   process, each open with its own mappings.
-- **MAP-15.** A segment that a pointer names and this open has not mapped is
-  mapped then, if the database has it.
+- **MAP-15.** Opening a handle/unit maps every existing segment in that
+  handle's selected working set before exposing the usable handle. This does
+  not map unrelated handles or change which ancestor handles must be opened.
+  A segment added later, or explicitly unmapped under MAP-5, is mapped when a
+  pointer first names it, if the database has it. The pointer path resolves
+  that miss before dereferencing memory, without requiring caller prewarming.
+  Cold attachment may allocate resources and raise MAP-71's file I/O error
+  through checked and unchecked pointer access alike; it is not an
+  unconditionally nonthrowing path. A physical mapping alone is not an
+  admitted segment view: any first-use integrity check required by MAP-41
+  completes before the body is exposed. Once mapping and that admission are
+  complete, access keeps the fast path guarantees of GEN-22/23/29. Opening
+  does not imply checking every segment body. Admission validates the file
+  before publishing its usable segment view and address registration
+  (MAP-18, MAP-82); checksum damage is MAP-70 in either pointer policy.
+  Failed opening releases its newly owned resources without exposing a
+  partial handle. Failed later attachment exposes no partial view, preserves
+  existing valid mappings and permits retry unless the file is actually
+  damaged, replaced or otherwise refused. Attachment retains the caller's
+  captured generation; it does not advance a snapshot.
 - **MAP-16.** Segment files are created through gyldan-catalog, so a segment
   never exists under its name half written. The catalogue gives every
   creator of one segment the same name (CAT-54 there); gyldan-mapped tells
   it one segment of a unit from another by the segment's number. So two
   creators of one segment cannot both succeed.
+  Segment and mapped root filenames carry the database's symbolic stem and
+  distinguishing coordinates, with an extension different from journals
+  (CAT-56). Header identities, not a shared stem, determine membership.
 
 ### Making and mapping segments
 
-- **MAP-80.** Segments are normally of the configured size. When
-  gyldan-generations asks for a larger one, for an allocation that does not
-  fit in an empty segment of the configured size, the segment is made at the
-  size asked. Such a segment is made when it is asked for; MAP-20 does not
-  apply to it.
+- **MAP-80.** Every segment of a unit uses its configured size in the first
+  build. An allocation that cannot fit the configured usable body is refused
+  by gyldan-generations as `AllocationRefused(too_large)` before files,
+  segment numbers or allocation marks change (GEN-37); mapped does not
+  create a larger segment for it. Larger segments and variable-size retained
+  reuse are deferred in [Deferred storage features](../../dev-docs/DEFERRED_STORAGE_FEATURES.md).
 - **MAP-81.** A segment's size is one that gyldan-generations allows
   (GEN-102 there): a whole number of its size units, at least one, and no
   more than the largest offset a segment pointer can hold. A size that is
@@ -98,21 +145,37 @@ journals.
   may have can be mapped. A build in which it is not is refused at compile
   time.
 - **MAP-89.** A segment is mapped at an address that is a multiple of the
-  address table's slice size (MAP-17), and the addresses from its end up to
+  address table's slice size (MAP-17), and the addresses from its physical
+  mapped end up to
   the next multiple are kept free (FILES-40 of gyldan-files), so that every
   slice belongs to at most one segment. A mapping is asked to lie wholly
   within the addresses the table covers (FILES-70 there). One the system
   places outside them is not kept, and gyldan-files' refusal reaches the
   caller.
-- **MAP-82.** Before a segment file is mapped, its length is checked against
-  the size its header records, and that size against MAP-81. A file of
-  another length is refused by that name, and a header whose size is not
-  valid is refused as damaged (MAP-70). Neither is mapped: touching a missing
-  part of a mapping would fault.
-- **MAP-83.** A segment creation that fails leaves the open as it was. The
-  number stays free, and neither a file nor a leftover remains. The error is
-  an I/O error, not "already there". The same open can make the segment on a
-  later try, and maps the segment if another process makes it meanwhile.
+- **MAP-82.** Before a segment file is mapped, its original capacity is
+  validated against MAP-80/81 and physical length must equal that full
+  configured capacity, whether mutable, unsealed or sealed. Every shorter
+  or longer file is wrong-length damage under MAP-70 before mapping, even
+  if its seal is valid; a future trimmed format is unsupported here. The
+  recorded used end must fit within capacity and pass overflow checks; it
+  bounds the contents checksum without shortening the file. An invalid
+  capacity or sealed extent is damaged. Sealed object-body access stays
+  within the recorded used extent once known.
+  Logical sealing may precede an exact extent being available in another
+  open: only while the original full physical length is validated may its
+  provisional body bound remain capacity, with existing snapshot/allocation
+  checks unchanged. That does not permit writes. No short file is admitted.
+- **MAP-83.** When segment creation fails and cleanup succeeds, the open is
+  unchanged, the number stays free, and no created file or leftover remains.
+  If cleanup also fails, report the original and cleanup failures together,
+  with known paths, file identities, surviving state and any uncertainty
+  (FILES-27). Do not claim the namespace is empty: a complete valid final
+  file may remain with uncertain naming durability. An original I/O failure
+  remains an I/O failure, not "already there". Retry inspects and revalidates
+  the actual state under existing ownership before reuse or cleanup; it
+  never blindly overwrites a valid file. Successful ordinary cleanup permits
+  retry in the same open, including mapping another process's valid winner.
+  Creation namespace uncertainty is not a journal transaction outcome.
 - **MAP-84.** Leftovers of segment creations that were interrupted are
   removed by the holder of the writer's lock of the unit the segments belong
   to, when gyldan-shared says (SHR-84 there), and by nobody else. Only a
@@ -121,7 +184,8 @@ journals.
   however like a leftover its name is, and a creation that another unit's
   writer has under way is never disturbed.
 - **MAP-85.** An open can say whether it has mapped a given segment, without
-  mapping it.
+  mapping it. This observes the physical mapping; it does not establish
+  first-use integrity or admission for body access (MAP-15, MAP-41).
 
 ### From an address to its segment
 
@@ -136,7 +200,10 @@ journals.
   no search.
 - **MAP-18.** Mapping a segment enters its whole range in the table, and only
   once the segment is fully set up, so a lookup never finds a segment that is
-  half made. Unmapping it clears those entries.
+  half made. A private mapping awaiting MAP-41's first-use validation is not
+  yet a usable registration; it enters the table after admission, before a
+  body pointer is exposed. This does not require upfront body verification
+  of all segments when a handle opens. Unmapping it clears those entries.
 - **MAP-19.** The table itself is address space reserved through gyldan-files
   and uses physical memory only for the slices that hold segments. On
   Windows the whole table is committed, because reading memory that is only
@@ -147,32 +214,49 @@ journals.
 - **MAP-20.** The next segment's file is made before it is needed, so that no
   commit waits for a file to be made. Making it ahead never changes where an
   allocation lands or what size its segment has (GEN-32 of
-  gyldan-generations). What is done with a segment that exists at another
-  size than the next allocation needs is open decision 2 of
-  gyldan-generations, and gyldan-mapped does what is decided there.
-- **MAP-21.** A segment is sealed in this order, each step through the
-  mapping (FILES-46 and FILES-47 of gyldan-files):
-  1. its contents are made durable;
-  2. a seal record is written in the segment's own header;
-  3. the file is made durable again.
+  gyldan-generations). All first-build segments of the unit have the same
+  configured capacity; retained segments are reused without resizing or
+  recreation after abort.
+- **MAP-21.** Durable sealing uses this order while the segment's mapping
+  remains read-only:
+  1. its immutable data body is made durable through the mapping (FILES-46);
+  2. the seal record is written into the kind-owned header through the
+     existing file handle's bounded write (FILES-17);
+  3. that file handle is synced, making the seal durable (FILES-12);
+  4. filesystem read-only protection is applied through gyldan-files
+     (MAP-90).
+  No step makes the mapping writable again or changes the sealed data body,
+  the common header or the immutable kind-header fields. The body checksum
+  and seal-record checksum remain CRC-32C (MAP-23). Mutable seal metadata is
+  read through the file's byte-read operation, not by assuming a positional
+  write updated an already mapped header view.
 - **MAP-22.** The seal record is in the header at the front of the file.
   Nothing is written after the contents to mark the end.
 - **MAP-23.** The seal record holds a mark that the segment is sealed, the
-  length of its contents, a checksum of its contents, the number of MAP-29,
-  and a checksum of the record itself, which is CRC-32C. Open decision 1
-  says which checksum is taken of the contents.
+  length of its contents, a CRC-32C checksum of its contents, the number of
+  MAP-29, and a separate CRC-32C checksum of the record itself. No SHA-256
+  checksum of the contents is required.
+  The allocator prepares the exact retained used end before publication and
+  supplies that frozen extent with the seal request after successful
+  publication (GEN-94). The contents length is that end minus
+  `first_object`, including retained allocation metadata and padding within
+  the used extent. The absolute used end is therefore derivable from this
+  existing record; its exact integrity extent does not authorize EOF trimming.
 - **MAP-24.** A seal record that fails its own checksum means the segment is
   not sealed. A power loss during sealing therefore leaves an unsealed
   segment, never a wrongly sealed one.
 - **MAP-25.** A sealed segment is mapped read-only by every process,
   including the writer. A stray write faults at once. The writer changes its
   own mapping from read-write to read-only in place, so the segment keeps
-  its address.
+  its address. The later kind-header seal write of MAP-21 uses the file
+  handle and does not relax that mapping protection.
 - **MAP-26.** Sealing does not hold up commits. From the moment the request
   to seal returns, the segment is reported as sealed (GEN-91 and GEN-100 of
-  gyldan-generations) and is written no more, whether or not its seal is
-  durable yet. A restart of the system that finds the seal not durable
-  finds the segment unsealed (MAP-24).
+  gyldan-generations) and its data body is written no more, whether or not
+  its seal is durable yet. The provider may still complete the kind-header
+  seal and then apply filesystem protection under MAP-21/90. Those background
+  steps do not hold up later commits. A restart of the system that finds the
+  seal not durable finds the segment unsealed (MAP-24).
 - **MAP-27.** A segment is sealed only when gyldan-generations asks for it,
   which is when a transaction is published: every segment that lies wholly
   below the segment of the published allocation mark is sealed then. A
@@ -194,10 +278,35 @@ journals.
 - **MAP-86.** No open keeps a writable mapping of a sealed segment for long.
   An open that holds a read-write mapping of a segment another process
   sealed makes that mapping read-only in place (MAP-25) when it finds the
-  seal. It looks for the seals of the segments it has mapped for writing
-  when it is asked to, and gyldan-shared asks each time it takes the unit's
-  writer's lock, before it writes. A segment first mapped after it was
-  sealed is mapped read-only.
+  logical seal. The owner supplies the current published allocation frontier
+  when asking for refresh: segments wholly below that frontier's segment are
+  logically sealed even if their asynchronous seal records do not yet exist
+  (GEN-91). gyldan-shared asks each time it takes the unit's writer's lock,
+  before it writes. Durable seal records are read through the file byte-read
+  operation and validated separately. The frontier establishes logical
+  immutability, not durable completion or a substitute sealing-generation
+  number. A segment first mapped after logical sealing is read-only.
+- **MAP-90.** After the seal's final sync succeeds, the provider asks
+  gyldan-files to make that same physical file read-only in the filesystem.
+  This is an additional write guard, separate from mapping protection and
+  seal validity. Filesystem permissions or attributes never establish a
+  checksum result, durable completion or permission to skip validation;
+  callers can change them and copies can carry or lose them. Existing open
+  writable descriptors or mappings may remain writable, so MAP-25/86 still
+  apply. A failure to set the guard is reported separately as protection
+  failure, preserving the valid durable seal and committed transaction; it
+  causes no rollback, truncation or body rewrite. Retrying protection under
+  the owner's authority need not rewrite a valid seal. Recovery and
+  replacement preserve read-only sealed bodies and use the existing staged
+  replacement/removal protocol; they do not make a body mapping writable to
+  repair it in place. The owning files layer handles platform-specific
+  metadata needed for an already authorized removal. This is no general
+  permission to make the body writable or overwrite the seal.
+- **MAP-91.** **Deferred:** sealed-segment EOF trimming is not part of the
+  first build; every segment retains its configured full length for life.
+  Future rationale and constraints are in
+  [Deferred storage features](../../dev-docs/DEFERRED_STORAGE_FEATURES.md), not
+  a pending first-build seal job or implementation prerequisite.
 
 ### What is current
 
@@ -206,7 +315,8 @@ journals.
   the unit.
 - **MAP-31.** That file also records what the mapped state depends on being
   true: the boot of the system it was last written in, and whether it has
-  been replaced.
+  been replaced. It also records whether the unit is ready for current reads
+  and transactions or is being rebuilt (MAP-37).
 - **MAP-32.** No file records a byte order, and none is refused for one.
   Every stored number is big-endian on every machine (BASE-40 of
   gyldan-base).
@@ -226,11 +336,31 @@ journals.
   what keeps the files single: creators of one unit's files compete for the
   name of its root file, which gyldan-catalog gives and which is the same
   for every creator of that file (CAT-54 there). Exactly one succeeds. The
-  others are refused as "already there" and leave nothing behind, and the
-  winner holds the files that a later open finds.
+  others are refused as "already there" and successful cleanup leaves nothing
+  from their attempts. Cleanup failure is reported under MAP-83/FILES-27,
+  without pretending that removal succeeded. The winner holds the files that
+  a later open finds.
 - **MAP-36.** A root file that is damaged, is of another kind, or is of a
   format this code does not know is refused by name (MAP-70), as a segment
   is.
+- **MAP-37.** An affected unit is unavailable for ordinary current reads
+  and new transactions while its working state is being rebuilt. Under the
+  unit's writer authority, the owner marks its usable old control as
+  rebuilding before replay starts and keeps every replacement candidate
+  unavailable until reconstruction is complete. Intermediate replay
+  publications are never offered as current state. The owner establishes
+  the final published generation and corresponding handle-local change,
+  validates the completed file set and records the current boot before the
+  provider makes the replacement ready. The provider publishes readiness
+  with release ordering; readers inspect it with acquire ordering before
+  and after capturing the current publication, without taking a reader lock.
+  Shared maps an observed rebuilding state to its named `rebuilding`
+  refusal and checks readiness again before starting a transaction. Missing,
+  damaged or untrusted control metadata retains its existing refusal or
+  trust result; there is no separate readiness file. A retained stale
+  snapshot reads its already captured backing under CORE-143 and SHR-100,
+  independently of current readiness, and is never revived or rebound by
+  activation. The readiness marker does not clear a replaced mark.
 - **MAP-87.** gyldan-mapped protects its two kinds' own headers itself: the
   common header's checksum does not cover them (CAT-14 of gyldan-catalog).
   The part of a segment's own header that never changes, which is its
@@ -239,7 +369,7 @@ journals.
   seal record has its own (MAP-23). In a root file the boot record is under
   a CRC-32C checksum of its own, and one that fails it counts as no boot
   recorded, so the state is not trusted. The publication word and the
-  replaced mark are one word each, written with one store.
+  replaced mark and readiness marker are one word each, written with one store.
 
 ### Trust
 
@@ -259,6 +389,8 @@ journals.
   root file is marked as replaced first. A process that still has the old
   files mapped learns of it at its next look at what is current and is told
   to open the database again. It is never moved onto the new files in place.
+  Retained stale snapshots continue reading their captured backing as
+  MAP-37 requires; they do not claim to be the current unit.
 - **MAP-44.** The current boot is recorded by the holder of the unit's
   writer's lock, before the store that makes a generation visible, whenever
   the boot recorded differs from the current one. It can also be recorded
@@ -285,8 +417,9 @@ journals.
 - **MAP-52.** Each unit of a database, which is one part that is written
   independently with a writer's lock of its own (CAT-17 of gyldan-catalog),
   has its own root file, and so its own publication word, boot record and
-  replaced mark. Every segment belongs to one unit, has that unit's tier,
-  and carries the unit's UUID in its common header. Each unit's files are
+  replaced and readiness marks. Every segment belongs to one unit, has that
+  unit's tier, and carries the unit's UUID and direct parent list in its
+  common header (MAP-8). Each unit's files are
   created, opened, trusted, made again and marked as replaced on their own,
   so nothing here makes the writer of one unit wait for the writer of
   another.
@@ -304,15 +437,17 @@ journals.
   a root file, and no boot record or replaced mark. It can still say all an
   opener must know before it reads: that a file is missing or damaged
   (MAP-70), that the state is not trusted (MAP-41), and that the files were
-  replaced (MAP-45).
+  replaced (MAP-45) or are being rebuilt (MAP-37).
 - **MAP-62.** An open made while a rebuild is putting new files in the place
   of a unit's old ones maps files of one set only. It finds the old set and
-  is refused as replaced, or the new set before the rebuild has recorded
-  the boot in it (MAP-44), which it reports as not trusted, or the complete
-  new set. It never maps a segment of one set under the root file of the
+  is refused as replaced or rebuilding, or the incomplete new set, which
+  it reports as rebuilding or not trusted, or the complete ready new set.
+  Recording a boot alone does not make a replacement ready (MAP-37).
+  It never maps a segment of one set under the root file of the
   other. How a segment of one set is told from the same segment of the
-  other follows from how the catalogue names the files a rebuild makes,
-  which is open decision 3 of gyldan-catalog.
+  other follows from the catalogue's filename and working-set coordinate
+  contract (CAT-50, CAT-54, CAT-56); distinct filenames alone do not prove
+  correct selection of the active set.
 - **MAP-63.** Closing an open, or letting go of it in any other way, writes
   nothing to any file and changes nothing that is shared. It gives up its
   mappings and its file handles and nothing more. So an open that a child of
@@ -325,11 +460,16 @@ journals.
   missing; already there; not a segment; a segment of another kind; a format
   this code does not know; damaged; a segment of another database; a segment
   whose header gives another number; a segment file of another length than
-  its header records; replaced.
+  its header records; replaced; rebuilding.
 - **MAP-71.** A file that cannot be looked at, opened or mapped because the
   system failed, for want of permission or of address space, say, is
   reported as the I/O error of gyldan-files, with its cause. It is never
   reported as a refusal of MAP-70, because the same file may open later.
+  This applies both while opening a handle and during later pointer-driven
+  attachment (MAP-15). The error can propagate through storage and its API
+  wrappers; it is not converted to a missing segment or an invalid pointer.
+  A read or attachment I/O error alone does not make the session stale as a
+  failed commit does.
 
 ## Interface (proposed)
 
@@ -338,7 +478,7 @@ Namespace `gyldan::mapped`.
 ```cpp
 struct SealRecord {
     base::ByteCount contents;
-    Checksum checksum;                               // of the contents (MAP-23); open decision 1
+    base::Checksum32 checksum;                       // CRC-32C of the contents (MAP-23)
     generations::GenerationNumber sealed_by;         // MAP-29: the published transaction that sealed it
 };
 
@@ -351,7 +491,7 @@ struct SegmentHeader {                 // the segment's own part, after the comm
 
 enum class Refusal {
     missing, already_exists, not_a_segment, other_kind, unsupported_format,
-    damaged, foreign_database, wrong_segment_number, wrong_length, replaced,
+    damaged, foreign_database, wrong_segment_number, wrong_length, replaced, rebuilding,
 };
 class DatabaseRefused : public std::runtime_error {
 public:
@@ -364,6 +504,7 @@ public:
 
 enum class Trust { this_boot, not_trusted };
 enum class Standing { current, replaced };                              // MAP-45
+enum class Availability { ready, rebuilding };                          // MAP-37
 enum class SegmentState { not_mapped, mapped };                         // MAP-85
 
 struct MappedAddresses {               // MAP-17: meets generations::AddressTable
@@ -376,48 +517,73 @@ class SegmentFiles {
 public:
     // MAP-34, MAP-35: makes the unit's root file, with its first generation published;
     // by the holder of the unit's writer's lock.
-    static SegmentFiles create(catalog::Catalog<Folder>&, catalog::DatabaseId, catalog::UnitId, SpaceOptions);
+    static SegmentFiles create(catalog::Catalog<Folder>&, catalog::DatabaseId, catalog::UnitId,
+                               const std::vector<catalog::UnitId>& parents, SpaceOptions); // MAP-8
+    // MAP-15: maps every existing segment of this unit's selected working set.
     // Throws DatabaseRefused; a failure of the system is files::IoError (MAP-71).
     static SegmentFiles open(catalog::Catalog<Folder>&, const catalog::DatabaseFiles&, catalog::UnitId, Access);
 
-    generations::SegmentView view(generations::SegmentNumber) const;                  // MAP-15, MAP-45
+    // MAP-15, MAP-41, MAP-45: attaches and completes pending admission before returning.
+    // MAP-70 damage or MAP-71 I/O failure may propagate through either pointer policy.
+    generations::SegmentView view(generations::SegmentNumber) const;
     SegmentState state(generations::SegmentNumber) const noexcept;                    // MAP-85: maps nothing
     void unmap(generations::SegmentNumber);                                           // MAP-5, MAP-13: no thread may still use its memory
     // MAP-80 to MAP-83, MAP-89; throws generations::SegmentRefused (MAP-81).
     generations::SegmentView create_segment(generations::SegmentNumber, base::ByteCount size);
-    // MAP-21, MAP-27, MAP-29. The shape of this call, with the number it
-    // carries, is WritableSpace's (GEN-94 of gyldan-generations).
-    generations::SegmentView seal_segment(generations::SegmentNumber, generations::GenerationNumber sealed_by);
+    // MAP-21, MAP-23, MAP-27, MAP-29: GEN-94 supplies frozen used_end from segment start.
+    generations::SegmentView seal_segment(generations::SegmentNumber,
+                                         generations::GenerationNumber sealed_by,
+                                         base::ByteOffset used_end);
     SealCheck check_seal(generations::SegmentNumber) const;                           // MAP-41: matches, differs, not_sealed
     std::optional<generations::GenerationNumber> sealed_by(generations::SegmentNumber) const;   // MAP-29: none if not sealed
-    void refresh_seals();                                                             // MAP-86
+    void refresh_seals(generations::AllocationMark published_mark);                    // MAP-86: owner supplies current published frontier
     const generations::Publication& publication() const;                              // MAP-30
 
     Trust trust() const;                                                              // MAP-41
     void record_boot();                                                               // MAP-44: by the holder of the unit's writer's lock
     Standing standing() const noexcept;                                               // MAP-45
     void mark_replaced();                                                             // MAP-43
+    Availability availability() const noexcept;                                       // MAP-37: acquire read
+    void mark_rebuilding();                                                           // MAP-37: caller holds writer authority
+    void publish_ready() noexcept;                                                    // MAP-37: owner prepared complete final publication and boot
     catalog::DatabaseId database() const noexcept;
     catalog::UnitId unit() const noexcept;                                            // MAP-52
 };
 
 enum class Access { read_only, read_write };
-struct SpaceOptions { base::ByteCount segment_size; generations::Tier tier; };
+struct SpaceOptions {
+    base::ByteCount segment_size;
+    generations::Tier tier;
+    Availability initial_availability = Availability::ready; // replacement candidates require rebuilding
+};
 ```
 
 ## Tests required
 
 - Every test of gyldan-generations, on segment files.
+- Segment files stay at configured full capacity through creation, abort,
+  reuse, sealing and reopen. Refuse every short or oversized physical file
+  before mapping, including a shortened file with a valid seal. Seal CRC
+  reads only its exact recorded used extent and performs no unused-tail scan
+  or truncate (MAP-12, MAP-13, MAP-23, MAP-82, MAP-91).
+- Pause after publication but before another open receives an exact seal
+  extent. Its validated full-length provisional view retains snapshot checks
+  and refuses writes; once the extent is known, its body bound is exact.
+  Do not guess the used end from the final allocation frontier, add reader
+  waits or demand a new shared extent table (MAP-82; GEN-100).
 - Creating and opening again: a new unit has its first generation published
-  and no boot recorded (MAP-34); segments are mapped only when
-  first named, as MAP-85 shows; each refusal of MAP-70 is provoked and
+  and no boot recorded (MAP-34). Opening maps all existing segments of that
+  selected working set, including ones no pointer has yet named, and no
+  unrelated handle's segments. MAP-85 observes those mappings without
+  attaching anything. Each refusal of MAP-70 is provoked and
   named, for a segment and for the root file (MAP-36).
 - A file that the system will not open is reported as an I/O error, not as a
   refusal (MAP-71).
 - Sizes: each size MAP-81 refuses, and a number that is taken, each refused
   with gyldan-generations' reason and with the number still free after a
-  refused size; an allocation larger than the configured size gets a segment
-  of its own (MAP-80); a segment file of the wrong length is refused by that
+  refused size; an allocation too large for the configured usable body is
+  refused without changing files or allocation state (MAP-80); a segment
+  file of the wrong length is refused by that
   name before it is mapped (MAP-82).
 - A segment unmapped and mapped again at another address: a runtime pointer
   kept across it still names the same object, as the test of GEN-28 of
@@ -426,8 +592,14 @@ struct SpaceOptions { base::ByteCount segment_size; generations::Tier tier; };
   from making the segment, and nothing is left (MAP-12, MAP-83).
 - A segment creation that fails at the step that gives the file its name:
   the open is unchanged, the error is an I/O error, no file or leftover
-  remains, the same open makes the segment on the next try, and it maps the
-  segment when another open makes it instead (MAP-83).
+  remains when cleanup succeeds, the same open makes the segment on the next
+  try, and it maps the segment when another open makes it instead (MAP-83).
+- Fail cleanup after the original create failure. Preserve both causes and
+  report known paths/identities and namespace uncertainty. Exercise a valid
+  complete final file whose naming durability is uncertain; retry revalidates
+  it under existing ownership rather than treating it as corrupt, absent or
+  safe to overwrite. Keep these diagnostics distinct from transaction-UUID
+  outcome lookup (MAP-83; FILES-27).
 - Leftovers: making a segment removes no planted leftover and no planted
   file whose name is nearly a leftover's (MAP-84).
 - One database opened twice in one process: two mappings of the same bytes,
@@ -454,9 +626,17 @@ struct SpaceOptions { base::ByteCount segment_size; generations::Tier tier; };
     the others are refused as "already there", and the winner holds the
     files a later open finds (MAP-35).
 - Sealing: a power loss simulated at each step of MAP-21 leaves an unsealed
-  segment; a sealed segment whose contents are then damaged is reported. The
+  segment or a complete valid seal, never a seal trusted over undurable body
+  bytes; a sealed segment whose contents are then damaged is reported. The
   power loss is simulated with a copy of the file that is brought up to date
   only when gyldan-files reports a range made durable (FILES-71 there).
+- The seal worker flushes the immutable body through its read-only mapping,
+  writes only the kind seal through the file handle, syncs that handle and
+  then applies filesystem read-only protection. Partial record writes,
+  failures of either sync and a protection-only failure are distinct. The
+  last preserves a valid durable seal and never reports transaction rollback.
+  Verify the exact order, unchanged body/common-header bytes, previously
+  mapped headers and fresh opens on macOS, Linux and Windows (MAP-21/90).
 - Sealing happens only at publication: a transaction that rolls into a new
   segment and is then rewound or abandoned seals nothing (MAP-27). A seal
   record holds the number of the published transaction that sealed it, and
@@ -467,11 +647,39 @@ struct SpaceOptions { base::ByteCount segment_size; generations::Tier tier; };
   the first is asked to look for seals, its mapping is read-only at the same
   address and a write through it faults; a segment first mapped after its
   seal is read-only from the start (MAP-86).
+  Repeat while the seal worker is paused before it writes any valid seal:
+  the published frontier still causes the next writer to downgrade that
+  segment. No filesystem permission check substitutes for that refresh.
+- Change or copy filesystem permissions independently of bytes. Read-only
+  files with damaged or absent seals still fail normal trust checks; writable
+  files with valid seals do not bypass checks or lose their durable history.
+  Exercise an existing writable descriptor and mapping across the permission
+  change to verify that safety does not depend on revoking them. Repair and
+  replacement of read-only files retain owner exclusion and never overwrite
+  the protected body in place (MAP-90).
 - The kinds' own headers: a segment whose number, tier or size is damaged is
   refused as damaged though its common header checks; a boot record that
   fails its checksum is reported as not trusted (MAP-87).
-- A segment made by one process and first named by a pointer in another is
-  mapped there (MAP-15).
+- After one process opens a handle, another grows it with a new segment.
+  Direct stored and runtime pointer access in the first process maps that
+  target before dereferencing it, with the same captured generation and
+  checked/unchecked behavior. Inject failures in file opening, header/length
+  inspection, reservation and mapping; the original I/O cause reaches the
+  caller, no partial view or registry entry escapes, existing mappings stay
+  usable, the session is not made stale and a later retry can succeed.
+  Test missing/damaged/replaced separately as named refusals. Count no
+  allocation or OS work on subsequent admitted/validated follows (MAP-15,
+  MAP-18, MAP-71).
+- After a restart, opening maps the existing selected set without verifying
+  every body. An unverified mapped body has no usable address registration;
+  first access completes MAP-41's check before exposing it. Inject a bad
+  checksum and assert named damage in both pointer policies. After successful
+  admission, following the same target meets the fast-path bounds.
+- Fail initial handle mapping after some segments were admitted; expose no
+  usable partial handle, release only its newly owned mappings/registrations
+  and file handles, preserve other opens, and succeed on a later retry.
+  Race a new segment's creation with opening and resolve any later observed
+  segment through the same demand-attachment path (MAP-15).
 - A simulated restart: the state is reported as not trusted, and so is a
   root file with no boot recorded (MAP-41). The boot is recorded before a
   generation is visible (MAP-44).
@@ -479,12 +687,27 @@ struct SpaceOptions { base::ByteCount segment_size; generations::Tier tier; };
   segment that goes missing or changes after the mark is refused as
   replaced, files that carry the mark are refused on opening, and the mark
   is never cleared (MAP-45).
+- Mark a unit rebuilding before replay, pause at every intermediate replay
+  publication, and attempt read-only open, a current read and a transaction
+  start. They report rebuilding or the applicable untrusted/replaced refusal;
+  no partial generation becomes current. Only completed activation exposes
+  the final generation/change. Verify acquire/release ordering, failure before
+  readiness, and process death with no clearing of old replacement state.
+  Keep a stale captured snapshot alive across the rebuild and later allocation;
+  its retained reads still work and it never becomes writable (MAP-37).
+- Root and child creation copy the same direct-parent list into every root
+  and segment header, including precreated and replacement files. Accept a
+  root whose unit UUID equals its logical database UUID. Refuse inconsistent,
+  foreign, self-cyclic and indirectly cyclic ancestry through catalogue
+  validation, and reject multiple parents as unsupported in the first build
+  without assigning inheritance precedence (MAP-8).
 - A read-only open of a unit whose files are sound, missing, damaged, not
   trusted and replaced in turn: each is reported by its name, and no byte of
   any file is changed (MAP-61).
 - Opens made again and again while another process replaces a unit's files:
-  each is refused as replaced, reports the state as not trusted, or opens
-  the complete new set, and none maps files of both sets (MAP-62).
+  each is refused as replaced or rebuilding, reports the state as not trusted,
+  or opens the complete ready new set, and none maps files of both sets
+  (MAP-62).
 - Closing an open changes no byte of any file (MAP-63).
 - A unit's segment files and root file deleted: the unit's files are created
   again, and nothing asks for anything the deleted files held (MAP-46).
@@ -506,12 +729,26 @@ Choices that need no further decision.
 - **A slice of the address table is 4 MiB,** and the table covers addresses
   below 2^48 (MAP-17). The sizes a segment may have are not set here: they
   are gyldan-generations' (MAP-81).
+- **CRC-32C protects both the segment contents and the seal record,** with
+  a separate checksum for each (MAP-23). Parent-handle entries have no
+  file-checksum field; catalogue reports the checksum from each file's own
+  kind header (CAT-16).
+- **Mapped owns the segment and root header readers.** gyldan-shared passes
+  them to the catalogue, which uses their lifetime and checksum observations
+  without interpreting either format (CAT-23, CAT-24).
+- **Logical sealing protects the body; durable sealing finishes the header.**
+  MAP-21 uses mapped body durability, a bounded file-handle seal write and
+  file sync, then filesystem read-only protection. Permissions are an extra
+  guard and never validation evidence (MAP-90).
 
 ## Deferred
 
 Not in the first build. Each is an addition that can be made later without
 undoing what is built first.
 
+- **Oversized allocations and sealed EOF trimming.** MAP-80/91 exclude both
+  from first-build work. See [Deferred storage features](../../dev-docs/DEFERRED_STORAGE_FEATURES.md)
+  for their complete future rationale and constraints.
 - **Tuning the configured segment size.** A segment is sealed at a
   publication (MAP-27), not at a size; what can be tuned is the size
   segments are made at. In the first build it is a parameter with a default.
@@ -519,20 +756,14 @@ undoing what is built first.
   replay is, which is measured once there is something to measure.
 - **Checking a sealed segment's checksum in the background.** In the first
   build it is checked when the segment is first used after a restart.
+- **Multiple-parent handle inheritance.** Common headers carry parent lists
+  now; this build accepts only an empty root list or one parent for a child.
+  This does not restrict concept inheritance, which this repository does
+  not interpret.
 
 ## Open decisions
 
-1. **Which checksum a seal record holds of its segment's contents**
-   (MAP-23). The options:
-   - CRC-32C, as for the headers. It is cheap to take over a whole segment,
-     and it finds damage, which is all MAP-41 asks of it;
-   - SHA-256, which is what a dependency on a file that never changes would
-     carry if the catalogue compares it with the seal (CAT-16 of
-     gyldan-catalog);
-   - both.
-
-   It is settled with open decision 1 of gyldan-catalog, which says how the
-   catalogue learns what a seal holds.
+No checksum choice remains open in this repository.
 
 Open elsewhere, and referred to here:
 
@@ -540,13 +771,9 @@ Open elsewhere, and referred to here:
   [gyldan-generations](../../gyldan-generations/dev-docs/REQUIREMENTS.md).
   MAP-53 and the interface follow what is decided there. That every unit
   has a root file of its own is not open (MAP-52).
-- **A segment that exists at another size than is needed** is open decision 2
-  of gyldan-generations. MAP-13, MAP-20 and MAP-28 follow what is decided
-  there.
 - **How a stored pointer finds its table** when one process has segment
   spaces of more than one kind is open decision 4 of gyldan-generations.
   MAP-17 follows what is decided there.
-- **What a name is made from,** and so how the files a rebuild makes are
-  named apart from the files they replace, is open decision 3 of
-  [gyldan-catalog](../../gyldan-catalog/dev-docs/REQUIREMENTS.md). MAP-16,
-  MAP-35 and MAP-62 follow what is decided there.
+The catalogue design owns the concrete naming proposal under CAT-50 through
+CAT-56. MAP-16, MAP-35 and MAP-62 use its shared stem and distinguishing
+working-set/file coordinates; replacement selection still requires validation.
