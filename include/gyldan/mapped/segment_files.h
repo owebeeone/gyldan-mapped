@@ -1590,7 +1590,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         for (const auto &segment : s->owned) {
             if (segment->seal && segment->admitted.load(std::memory_order_acquire)) {
                 GYLDAN_LOG_DEBUG(s->logger, "mapped.durability_skipped",
-                    "file", segment->name.native().string(),
+                    "file", files::diagnostic_path(segment->name.native()),
                     "reason", "sealed_body_admitted", "sealed", true, "admitted", true);
                 // Admission verified the seal/body through the independent
                 // integrity path. Its body was durable before that seal was
@@ -1599,7 +1599,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             }
             if (segment->mapping) {
                 GYLDAN_LOG_DEBUG(s->logger, "mapped.durability_requested",
-                    "file", segment->name.native().string(),
+                    "file", files::diagnostic_path(segment->name.native()),
                     "reason", "activation_unsealed_body", "sealed", segment->seal.has_value(),
                     "admitted", segment->admitted.load(std::memory_order_acquire));
                 segment->mapping->make_durable(base::ByteOffset::zero(),
