@@ -224,7 +224,7 @@ public:
         registration.capacity = detail::raw(context->root_mapping->length());
         registration.end.store(registration.capacity, std::memory_order_relaxed);
         Registry::install(registration); context->bases[0].store(registration.base, std::memory_order_release);
-        context->bindings.emplace(0, typename Space::FileBinding{control_name(token.old_.context_handle()),
+        context->bindings.emplace(std::uint16_t{0}, typename Space::FileBinding{control_name(token.old_.context_handle()),
             context->root_file->physical(), context->root_common->file});
         context->frontier.store(detail::raw(token.ready_.checkpoint.allocation_mark().segment()), std::memory_order_relaxed);
         catalog::Catalog<catalog::CatalogTraits<Folder>> catalog(context->folder, kind_readers());

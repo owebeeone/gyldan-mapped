@@ -94,6 +94,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     struct context {
         generations::SpaceIdentity identity = generations::SpaceIdentity::fresh();
         Folder folder;
+        log::Channel logger;
         UnitSpec spec;
         Access access;
         typename Traits::boot boot;
@@ -127,7 +128,12 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         context(Folder source, UnitSpec settings, Access mode, typename Traits::boot boots,
                 typename Traits::uuids ids)
             : folder(std::move(source)), spec(std::move(settings)), access(mode),
-              boot(std::move(boots)), uuids(std::move(ids)) {}
+              boot(std::move(boots)), uuids(std::move(ids)) {
+            folder = files::described_folder(std::move(folder), [unit = spec.naming.handle.unit](log::RecordBuilder& entry) {
+                entry.add("handle", unit.uuid().text());
+            });
+            logger = files::diagnostic_channel(folder, "mapped");
+        }
         ~context() {
             if (root_registration) {
                 Registry::remove(*root_registration);
@@ -610,7 +616,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             }
         }
         s->control_only = true;
-        s->bindings.emplace(0, FileBinding{observed.name, observed.physical, observed.header.file});
+        s->bindings.emplace(std::uint16_t{0}, FileBinding{observed.name, observed.physical, observed.header.file});
         attach_root(s.get());
         return SegmentFiles(std::move(s));
     }
@@ -1583,16 +1589,25 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         const auto head = detail::encode_head(token.head_, token.identity().file);
         for (const auto &segment : s->owned) {
             if (segment->seal && segment->admitted.load(std::memory_order_acquire)) {
+                GYLDAN_LOG_DEBUG(s->logger, "mapped.durability_skipped",
+                    "file", segment->name.native().string(),
+                    "reason", "sealed_body_admitted", "sealed", true, "admitted", true);
                 // Admission verified the seal/body through the independent
                 // integrity path. Its body was durable before that seal was
                 // written; a read-only reopened handle needs no new flush.
                 continue;
             }
             if (segment->mapping) {
+                GYLDAN_LOG_DEBUG(s->logger, "mapped.durability_requested",
+                    "file", segment->name.native().string(),
+                    "reason", "activation_unsealed_body", "sealed", segment->seal.has_value(),
+                    "admitted", segment->admitted.load(std::memory_order_acquire));
                 segment->mapping->make_durable(base::ByteOffset::zero(),
                                                segment->mapping->length());
             }
         }
+        GYLDAN_LOG_DEBUG(s->logger, "mapped.durability_requested",
+            "reason", "activation_root");
         s->root_mapping->make_durable(base::ByteOffset::zero(), s->root_mapping->length());
         s->root_file->write_at(
             base::ByteOffset::at(detail::head_offsets[detail::head_index(token.head_.sequence)]),
@@ -1603,6 +1618,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             lineage);
         s->root_file->sync();
         token.durable_ = true;
+        GYLDAN_LOG_INFO(s->logger, "mapped.activation_durable");
     }
 
   private:
