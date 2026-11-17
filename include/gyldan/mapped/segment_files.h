@@ -1446,6 +1446,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 if (!segment->mapping) {
                     auto &attached = attach_locked(s, segment->registration.number);
                     admit(attached);
+                } else if (segment->seal && !segment->admitted.load(std::memory_order_acquire)) {
+                    admit(*segment);
                 }
             }
         }
@@ -1464,6 +1466,12 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         const auto lineage = detail::encode_lineage(token.lineage_, token.identity());
         const auto head = detail::encode_head(token.head_, token.identity().file);
         for (const auto &segment : s->owned) {
+            if (segment->seal && segment->admitted.load(std::memory_order_acquire)) {
+                // Admission verified the seal/body through the independent
+                // integrity path. Its body was durable before that seal was
+                // written; a read-only reopened handle needs no new flush.
+                continue;
+            }
             if (segment->mapping) {
                 segment->mapping->make_durable(base::ByteOffset::zero(),
                                                segment->mapping->length());

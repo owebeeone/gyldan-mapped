@@ -1,5 +1,17 @@
 # Mapped validation
 
+## Read-only sealed mapping fix checkpoint
+
+The reopened-candidate durability fix passed **66 checks in Debug and Release
+on Windows 11 and WSL GCC**, report `20261117-164038-ow83wtlv`, bundle
+`1134c0f874cb`. Sealed mappings are independently CRC-admitted, then their
+already-durable bodies are excluded from the candidate flush. Root and
+unsealed-tail barriers remain. The new test closes/reopens a candidate with a
+filesystem-guarded sealed segment and completes durable activation. This fix
+has not yet had the full matrix rerun; the earlier 65-check evidence below
+remains scoped to its recorded source. No additional qualification was awaited
+for the user's requested checkpoint.
+
 ## Root version 2 and current-replay checkpoint
 
 17 November 2026. All **65 CTest checks passed in Debug and Release on all

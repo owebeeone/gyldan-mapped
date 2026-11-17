@@ -304,6 +304,30 @@ TEST_F(MappedDisk, DurablePreparedCandidateCanResumeWithExactPredecessorEvidence
     resumed.confirm_predecessor(token, predecessor_file, proof);
     EXPECT_EQ(resumed.activate(std::move(token)), Space::Activation::ready);
 }
+TEST_F(MappedDisk, ReopenedCandidateDurabilityUsesVerifiedSealInsteadOfFlushingReadOnlyFile) {
+    auto settings = spec();
+    settings.naming.handle.unit = c::UnitId::from_uuid(uuid(6));
+    settings.naming.handle.parents = {spec().naming.handle.unit};
+    settings.set = c::WorkingSetId::from_uuid(uuid(7));
+    settings.initial_availability = m::Availability::rebuilding;
+    {
+        auto candidate = Space::create_unit(folder, settings);
+        candidate.record_boot();
+        candidate.prepare_through(m::SegmentNumber::at(3));
+        g::HeapLock::Name name;
+        g::Writer<Space> writer(candidate, name, settings.capacity);
+        auto tx = writer.begin();
+        tx.allocate(Count::bytes(50000), b::Alignment::word());
+        tx.allocate(Count::bytes(50000), b::Alignment::word());
+        tx.publish();
+        EXPECT_EQ(candidate.seal_next().progress, m::SealProgress::completed);
+    }
+    auto candidate = Space::open(folder, settings, m::Access::rebuilding);
+    auto token = candidate.prepare_activation(candidate.snapshot().head());
+    EXPECT_NO_THROW(candidate.make_candidate_durable(token));
+    ASSERT_TRUE(token.durable());
+    EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::ready);
+}
 TEST_F(MappedDisk, CatalogObservedNamesResolveRenamedRootSegmentsAndLaterGrowth) {
     space->prepare_segment(m::SegmentNumber::first());
     auto root = root_info();

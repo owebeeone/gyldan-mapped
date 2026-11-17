@@ -90,10 +90,14 @@ Under Shared's writer/recovery authority:
    trusted boot and candidate snapshot, remaps retained candidate mappings if
    required, and freezes activation preparation. New writes/preparation/unmap
    and boot changes through that context are refused while the token exists.
-4. `candidate.make_candidate_durable(token)` flushes candidate mappings, writes
+4. `candidate.make_candidate_durable(token)` flushes root/unsealed candidate mappings, writes
    the current head and alternate activation-intent lineage through Files,
    then syncs the root. Readiness remains rebuilding. A failed barrier leaves
-   the token not durable and cannot authorize activation.
+   the token not durable and cannot authorize activation. Existing sealed bodies
+   qualify for skipping this flush only after independent CRC admission. Their
+   bodies were durable before their seals were written. This avoids flushing a
+   reopened read-only Windows handle; unverified bodies do not qualify, and all
+   root and unsealed-tail barriers remain required.
 5. `old.mark_replaced_durable(token)` validates the candidate's exact lineage,
    clears old readiness, permanently marks it replaced, writes its full successor
    evidence and syncs. Only successful sync authorizes this token's predecessor.
