@@ -13,6 +13,7 @@ protocols. One space represents one independently published unit/tier.
 
 - [API, wire layout and provider handshake](dev-docs/API.md).
 - [Version 2 root heads, typed inspection and durable activation](dev-docs/ROOT_FORMAT_V2.md).
+- [Certified sealed replay and isolated physical repair](dev-docs/SEALED_REPLAY.md).
 - [Requirements](dev-docs/REQUIREMENTS.md), [design](dev-docs/DESIGN.md).
 - [Probe reuse](dev-docs/PROBE_REVIEW.md), [validation](dev-docs/VALIDATION.md).
 - [Compiled consumer](tests/consumer/main.cpp).

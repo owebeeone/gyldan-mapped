@@ -122,6 +122,21 @@ These are native compiler/platform mapping tests; they do not establish a
 universal ISO C++ object-lifetime guarantee for arbitrary user-defined classes.
 Persistent objects still obey Base/Store restrictions and their layout contract.
 
+## Sealed replay extension
+
+The later [sealed replay provider](SEALED_REPLAY.md) extends the original
+checkpoint above. Full provider suites passed **81/81** with MSVC 19.44 Release
+and WSL GCC 14.3 Debug, including isolated headers, both consumers and native
+processes. The WSL process fixture now uses the configured `TMPDIR` rather than
+the build-cache filesystem; this preserves the meaning of filesystem profiles.
+
+Added checks cover every-byte certificate corruption, CRC-valid semantic damage,
+capacity/extent bounds, legacy/new header metadata, exact frozen-boundary replay
+and rebind, private retry, suffix seal retention, damaged/truncated target-only
+repair, and interrupted same-set physical control retirement/retry. These local
+results do not qualify the new extension on every platform in the older GCI
+matrix above. Its final GCI result must name the later source snapshot.
+
 ## Ownership and limits
 
 Shared owns Catalog conflict/ancestry validation, active-set selection,

@@ -135,6 +135,11 @@ return cases are specified in [ROOT_FORMAT_V2.md](ROOT_FORMAT_V2.md).
 Legacy `prepare_ready`/`publish_ready` wrap that preparation for first roots;
 they do not bypass predecessor proof.
 
+Sealed restart and target-only repair use `CheckpointOrigin`,
+`SegmentCertificate`, `FrozenReplay` and `PhysicalRecovery`. Their checkpoint,
+private-image, boundary-verification and same-set physical handoff contracts
+are specified in [SEALED_REPLAY.md](SEALED_REPLAY.md).
+
 ## Wire layout
 
 Every number is big-endian. No host-order marker is stored. Catalog owns the
@@ -143,7 +148,7 @@ All body/object offsets are absolute from the beginning of the file. Bodies
 start at 4096 in data segments and 8192 in root files; the fixed root file has
 Files' 64 KiB mapping-unit length.
 
-The segment kind header is 80 bytes: 8-byte kind signature, 8-byte capacity,
+The legacy segment kind header is 80 bytes: 8-byte kind signature, 8-byte capacity,
 2-byte number, 2-byte tier, four reserved bytes, CRC-32C over the first 24 bytes,
 four reserved bytes, then a 48-byte seal. The seal holds an 8-byte signature,
 8-byte contents length, 4-byte contents CRC, reserved word, 8-byte sealing
@@ -151,12 +156,16 @@ generation, reserved word, CRC-32C over its first 40 bytes and reserved word.
 Contents length is `used_end - 4096`. A failed seal CRC means unsealed; a
 CRC-valid impossible extent is damage. Physical EOF always remains capacity.
 
+New data-segment major version 2 adds proposed and final checkpoint evidence
+after that 80-byte prefix, for a 1760-byte kind header. Its body still starts at
+4096 with full configured physical capacity. See [SEALED_REPLAY.md](SEALED_REPLAY.md).
+
 Root kind major version 2 ends at absolute 8192 and contains a 256-byte static
 prefix, alternating transaction heads in the first two 4 KiB blocks and two
 CRC-protected lineage records. Its exact layout and compatibility policy are
 in [ROOT_FORMAT_V2.md](ROOT_FORMAT_V2.md). The first descriptor is built by
 generations before Catalog publishes the name. Data-segment kind version 1
-is unchanged.
+remains readable; new data segments use major version 2.
 
 The native address registry covers addresses below 2^48, one entry per 4 MiB
 slice, reserving 512 MiB through Files. Windows commits that table; Unix uses

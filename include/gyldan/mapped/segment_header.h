@@ -1,5 +1,5 @@
 #pragma once
-#include <gyldan/mapped/root_codec.h>
+#include <gyldan/mapped/physical_recovery_codec.h>
 
 namespace gyldan::mapped {
 namespace detail {
@@ -26,6 +26,7 @@ inline void checksum(base::Bytes &bytes, std::size_t payload) {
     put(bytes, payload, raw(base::Crc32c::of(base::ByteView(bytes).first(payload))), 4);
 }
 inline constexpr std::uint64_t segment_magic = 0x67796c7365673031ULL;
+inline constexpr std::uint64_t segment_magic_v2 = 0x67796c7365673032ULL;
 inline constexpr std::uint64_t root_magic = 0x67796c726f6f7432ULL;
 inline constexpr std::uint64_t seal_magic = 0x67796c7365616c31ULL;
 } // namespace detail
@@ -34,6 +35,7 @@ struct SegmentHeader {
     Tier tier;
     SegmentSize capacity;
     std::optional<SealRecord> seal;
+    bool restart_capable = false;
 };
 inline base::Bytes encode_seal(const SealRecord &seal) {
     if (detail::raw(seal.used_end) < detail::first_object ||
@@ -76,9 +78,17 @@ inline base::Bytes encode_segment_header(SegmentNumber number, Tier tier, Segmen
     detail::checksum(bytes, 24);
     return bytes;
 }
+inline base::Bytes encode_segment_header_v2(SegmentNumber number, Tier tier, SegmentSize capacity) {
+    auto bytes = encode_segment_header(number, tier, capacity);
+    bytes.resize(segment_v2_header_bytes, 0);
+    detail::put(bytes, 0, detail::segment_magic_v2);
+    detail::checksum(bytes, 24);
+    return bytes;
+}
 inline SegmentHeader read_segment_header(base::ByteView bytes) {
-    if (bytes.size() != detail::segment_header_bytes ||
-        detail::get(bytes, 0) != detail::segment_magic || !detail::checksum_good(bytes, 24) ||
+    const auto current = bytes.size() == segment_v2_header_bytes;
+    if ((!current && bytes.size() != detail::segment_header_bytes) ||
+        detail::get(bytes, 0) != (current ? detail::segment_magic_v2 : detail::segment_magic) || !detail::checksum_good(bytes, 24) ||
         detail::get(bytes, 20, 4) != 0 || detail::get(bytes, 28, 4) != 0) {
         throw DatabaseRefused(Refusal::damaged);
     }
@@ -89,7 +99,7 @@ inline SegmentHeader read_segment_header(base::ByteView bytes) {
     const auto capacity = SegmentSize::of(size);
     return {SegmentNumber::at(static_cast<std::uint16_t>(detail::get(bytes, 16, 2))),
             Tier::of(static_cast<std::uint16_t>(detail::get(bytes, 18, 2))), capacity,
-            read_seal(bytes.subspan(detail::seal_offset), capacity)};
+            read_seal(bytes.subspan(detail::seal_offset, detail::seal_bytes), capacity), current};
 }
 inline base::Bytes encode_root_header(Tier tier, SegmentSize capacity, std::size_t common = 120) {
     base::Bytes bytes(detail::root_header_bytes, 0);
@@ -134,6 +144,14 @@ inline RootSnapshot read_root_kind(const catalog::CommonHeader &common, base::By
     auto lineage = detail::select_lineage(
         detail::decode_lineage(at(detail::lineage_offsets[0], detail::lineage_bytes), owner),
         detail::decode_lineage(at(detail::lineage_offsets[1], detail::lineage_bytes), owner));
+    const auto physical_first = at(physical_recovery_offsets[0], physical_recovery_bytes);
+    const auto physical_second = at(physical_recovery_offsets[1], physical_recovery_bytes);
+    auto physical = select_physical_recovery(decode_physical_recovery(physical_first, owner.file),
+        decode_physical_recovery(physical_second, owner.file));
+    if (!physical && (!detail::root_zero(physical_first, 0, physical_first.size())
+        || !detail::root_zero(physical_second, 0, physical_second.size()))) {
+        throw DatabaseRefused(Refusal::damaged);
+    }
     const auto ready = detail::get(bytes, detail::ready_offset),
                replaced = detail::get(bytes, detail::replaced_offset);
     if (ready > 1 || replaced > 1 || (ready && (replaced || lineage.phase != RootPhase::active)) ||
@@ -147,15 +165,17 @@ inline RootSnapshot read_root_kind(const catalog::CommonHeader &common, base::By
         boot = files::BootIdentity::from_bytes(
             boot_bytes.subspan(8, static_cast<std::size_t>(length)));
     }
+    const auto retiring = physical && physical->phase == PhysicalRecoveryPhase::retiring;
     return {common,
             std::move(lineage),
             std::move(head),
-            ready ? Availability::ready : Availability::rebuilding,
-            replaced || lineage.phase == RootPhase::replaced ? Standing::replaced
+            ready && !retiring ? Availability::ready : Availability::rebuilding,
+            retiring || replaced || lineage.phase == RootPhase::replaced ? Standing::replaced
                                                              : Standing::current,
             boot,
             tier,
-            capacity};
+            capacity,
+            std::move(physical)};
 }
 inline catalog::KindReaders kind_readers() {
     catalog::KindReaders readers;
@@ -181,6 +201,18 @@ inline catalog::KindReaders kind_readers() {
                         catalog::KindProblem{catalog::KindIssue::invalid_value, {}, {}},
                         {},
                         {}};
+            }
+        });
+    readers.add({catalog::FileKind::segment(), catalog::MajorVersion::of(2),
+                 base::ByteCount::bytes(segment_v2_header_bytes), base::ByteCount::bytes(segment_v2_header_bytes),
+                 {catalog::FileRole::unit_segment}},
+        [](const auto&, base::ByteView bytes) -> catalog::KindMetadata {
+            try {
+                const auto header = read_segment_header(bytes);
+                return {catalog::KindCheck::good, {}, header.seal ? catalog::Lifetime::closed : catalog::Lifetime::written,
+                    header.seal ? std::optional(header.seal->checksum) : std::nullopt};
+            } catch (const DatabaseRefused&) {
+                return {catalog::KindCheck::damaged, catalog::KindProblem{catalog::KindIssue::invalid_value, {}, {}}, {}, {}};
             }
         });
     readers.add({catalog::FileKind::root(),

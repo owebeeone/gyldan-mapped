@@ -1,4 +1,4 @@
-add_executable(mapped_tests mapped_test.cpp failure_test.cpp allocation_probe.cpp)
+add_executable(mapped_tests mapped_test.cpp failure_test.cpp allocation_probe.cpp checkpoint_certificate_test.cpp frozen_replay_test.cpp physical_recovery_test.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(mapped_tests PRIVATE Threads::Threads)
 target_link_libraries(mapped_tests PRIVATE gyldan::mapped gyldan::files_native gyldan::testing GTest::gtest_main)

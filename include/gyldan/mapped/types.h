@@ -147,6 +147,17 @@ struct RootLineage {
     std::optional<SuccessorEvidence> successor{};
     friend bool operator==(const RootLineage &, const RootLineage &) = default;
 };
+using PhysicalRecoveryRevision = RootOrdinal<struct PhysicalRecoveryRevisionDomain>;
+enum class PhysicalRecoveryPhase { retiring, ready };
+struct PhysicalRecoveryRecord {
+    PhysicalRecoveryRevision revision;
+    PhysicalRecoveryPhase phase;
+    base::Uuid nonce;
+    catalog::FileId source_certificate;
+    generations::Checkpoint checkpoint;
+    RootHead head;
+    friend bool operator==(const PhysicalRecoveryRecord&, const PhysicalRecoveryRecord&) = default;
+};
 struct UnitSpec;
 class RootSnapshot {
     catalog::CommonHeader common_;
@@ -157,14 +168,15 @@ class RootSnapshot {
     files::BootIdentity boot_;
     Tier tier_;
     SegmentSize capacity_;
+    std::optional<PhysicalRecoveryRecord> physical_recovery_;
 
   public:
     RootSnapshot(catalog::CommonHeader common, RootLineage lineage, RootHead head,
                  Availability availability, Standing standing, files::BootIdentity boot, Tier tier,
-                 SegmentSize capacity)
+                 SegmentSize capacity, std::optional<PhysicalRecoveryRecord> physical_recovery = {})
         : common_(std::move(common)), lineage_(std::move(lineage)), head_(std::move(head)),
           availability_(availability), standing_(standing), boot_(boot), tier_(tier),
-          capacity_(capacity) {}
+          capacity_(capacity), physical_recovery_(std::move(physical_recovery)) {}
     RootIdentity identity() const {
         return {common_.database, common_.unit, *common_.coordinates.working_set(), common_.file};
     }
@@ -176,6 +188,9 @@ class RootSnapshot {
     }
     const RootHead &head() const noexcept {
         return head_;
+    }
+    const std::optional<PhysicalRecoveryRecord>& physical_recovery() const noexcept {
+        return physical_recovery_;
     }
     Availability availability() const noexcept {
         return availability_;
