@@ -4,6 +4,13 @@
 Shared can proceed against these interfaces. See [API.md](API.md) for exact
 types/layout and [VALIDATION.md](VALIDATION.md) for executed evidence.
 
+The initial checkpoint below is extended by [ROOT_FORMAT_V2.md](ROOT_FORMAT_V2.md).
+That document supersedes its single-word root and flag-only activation protocol.
+It supplies typed observed-file inspection, opaque replay anchors, alternating
+transaction heads, exact durable replacement lineage and a prepared return view
+with no fallible postvisibility capture. Existing-file names come from Catalog
+observations, including renamed files and later growth.
+
 ## Dependencies and build
 
 Use the checkpointed workspace versions of mapped, generations, files, catalog,
@@ -78,9 +85,11 @@ among roots automatically. Under the unit writer authority:
 3. Keep reconstruction access (`Access::rebuilding`) private. Replay through its
    writer; intermediate publications are not current. Validate the completed
    file set, final generation and handle-local change, then record its boot.
-4. Permanently mark the old root replaced before activating the replacement.
-   Prepare the new root's activation token with `prepare_ready()` and finish
-   activation with `std::move(token).publish() noexcept`.
+4. Prepare the new root's exact final head with `prepare_activation`, make its
+   intent and candidate bytes durable with `make_candidate_durable`, then call
+   `old.mark_replaced_durable(candidate_token)` to persist exact successor proof.
+   Finish with `candidate.activate(std::move(token)) noexcept`. See the version 2
+   protocol for interrupted same-boot sync and resumption handling.
 5. Serve through ordinary reader/writer opens of the selected ready set. Do not
    expose the private rebuilding handle as a current client session.
 

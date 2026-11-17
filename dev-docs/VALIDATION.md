@@ -1,5 +1,51 @@
 # Mapped validation
 
+## Root version 2 and current-replay checkpoint
+
+17 November 2026. All **65 CTest checks passed in Debug and Release on all
+11 targets** listed below, including Pi ext4/XFS/Btrfs, both Windows versions
+on NTFS/ReFS, native ARM Mac, Rosetta x86-64 Mac and WSL GCC/Clang. Report:
+`~/.gci/runs/20261117-161132-e9x5_0ps`; source bundle
+`055fc65a078b572d7b3131917f7092ab46e17145fb0e81fd32c6e79ff24f5e95`.
+Early Pi attempts failed at SSH banner exchange before compilation. Connectivity
+recovered and the final three Pi workers passed both modes; no failure was
+counted as a skip or pass.
+
+GCC and Clang ASan/UBSan passed all 65 checks with no disabled checks:
+`~/.gci/runs/20261117-161213-pve_wu07`, the same source bundle `055fc65a078b`.
+Validation/proposal documents were finalized after those code runs.
+
+New evidence covers typed observed-root inspection and actual allocator settings;
+unchanged common headers; absolute 8192-byte control reservation; alternating
+head blocks; staged journal anchors invisible in both existing mappings and
+new opens before the hook returns; hook failure/retry; every torn head/lineage
+prefix; concurrent root inspection; exact successor intent and incarnation;
+candidate/old-root sync failures; nonthrowing activation with no allocation or
+file writes/sync; interrupted candidate resume with resynced predecessor proof;
+active roots after retired predecessor removal; current catch-up preserving
+activation lineage while gating public captures; control-only recovery with
+corrupt members; and renamed root/segment/later-growth lookup through Catalog.
+The final-release lifetime case makes the readiness token the only owner and
+verifies that publishing it does not destroy its native File backing. The token
+retains that pin until later destruction, and a second publication is consumed.
+
+The standalone Generations post-hook admission failure regression passed
+93 checks per Debug/Release mode on MSVC 19.33, MSVC 19.44 and WSL GCC:
+`~/.gci/runs/20261117-151235-9b6b3rgt`, bundle `69c682144b1b`.
+Publication returns its prebuilt view even when provider reads begin failing
+inside the durability hook; no fallible `latest()` follows visibility.
+The final standalone checkpoint also passed all 93 checks per Debug/Release
+mode on all seven compiler/architecture profiles (Pi, both Windows versions,
+WSL GCC/Clang, native ARM Mac and Rosetta x86-64 Mac):
+`~/.gci/runs/20261117-160917-ysmbax_s`, bundle `f312d58773df`.
+
+These runs do **not** implement or qualify SHR-47/48's sealed-prefix adoption
+and single-segment repair. Those required interfaces and the coordinated next
+format are recorded in [SEALED_RESTART_API_PROPOSAL.md](SEALED_RESTART_API_PROPOSAL.md).
+No GitHub Actions run was started or inspected.
+
+## Historical initial checkpoint
+
 17 November 2026. Tested source bundle
 `97fd94268f1af6730602812136b8a69d3c72b67ab8377181134bac4ef59c7d86`.
 The validation/handoff documents were finalized after this code run.

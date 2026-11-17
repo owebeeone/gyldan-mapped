@@ -6,6 +6,9 @@ integration boundaries are in [VALIDATION.md](VALIDATION.md).
 [REQUIREMENTS.md](REQUIREMENTS.md) remains authoritative. The detailed rationale
 below predates implementation; API.md supersedes its proposed module split
 and illustrative signatures.
+[ROOT_FORMAT_V2.md](ROOT_FORMAT_V2.md) records the coordinated Shared root
+format, atomic publication, durable lineage, typed inspection and activation
+interfaces implemented after the initial checkpoint.
 MAP-23 settles CRC-32C for both contents and seal-record checksums. MAP-7 and
 CAT-23/24 assign segment/root header interpretation to mapped, supplied to
 the catalogue through shared. Common headers stay immutable under CAT-64.

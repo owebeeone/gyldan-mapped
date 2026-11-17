@@ -368,8 +368,43 @@ journals.
   is made, and a segment whose header fails it is refused as damaged. The
   seal record has its own (MAP-23). In a root file the boot record is under
   a CRC-32C checksum of its own, and one that fails it counts as no boot
-  recorded, so the state is not trusted. The publication word and the
-  replaced mark and readiness marker are one word each, written with one store.
+  recorded, so the state is not trusted. Replaced and readiness markers are
+  one word each, written with one store. Version 2 publication uses the
+  independently validated alternating heads of MAP-92; its atomic sequence
+  release is the visibility transition.
+
+- **MAP-92.** Root transaction heads alternate in the first two absolute
+  4 KiB blocks, preserving Catalog's immutable common bytes. Each contains
+  a monotone sequence, opaque generations publication address, generation,
+  optional opaque prior journal position/own UUID/previous UUID, owning FileId
+  and independent CRC-32C. Selection uses the highest valid sequence and
+  refuses conflicting equal sequences or stable absence of valid heads.
+  Preparation before journal durability must not make a newer head selectable;
+  only the final nonthrowing publication release does so. Root body placement
+  and pointer bounds reserve the complete first 8192 bytes for control.
+- **MAP-93.** Replacement persists validated monotone incarnation, exact
+  predecessor identity, activation intent and exact successor evidence in
+  independently protected alternating lineage records. Make candidate payload
+  and intent durable while rebuilding; then persist and sync the old root's
+  permanent replacement and exact successor identity/incarnation/head; only
+  afterward release candidate readiness. A failed durability barrier cannot
+  authorize activation. Activation performs no allocation or Files call and
+  returns a named result without throwing. Reopening interrupted same-boot
+  evidence repeats required sync before authorization. Active replacements
+  do not require retired predecessor files to remain forever.
+- **MAP-94.** Public typed root inspection revalidates a Catalog observation's
+  physical identity, immutable common bytes and root format and exposes the
+  actual allocator configuration, committed head, boot, readiness and lineage.
+  Shared reconstructs UnitSpec through that API rather than guessed capacity
+  or private-byte parsing. Existing-file lookup uses Catalog-observed names,
+  validates opened ownership/physical identity and refreshes for later growth;
+  canonical filenames remain a creation convention, not ownership evidence.
+- **MAP-95.** Catch-up of an already-active incarnation gates ordinary current
+  captures while applying privately and prepares a final nonthrowing readiness
+  release without changing its activation lineage or requiring a retired
+  predecessor file. A control-only recovery open validates the observed root
+  without scanning/opening corrupt members, can mark it unavailable/replaced,
+  and never grants current-data access.
 
 ### Trust
 

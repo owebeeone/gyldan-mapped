@@ -10,8 +10,24 @@ namespace {
 struct ObservedFile : f::DiskFolders::folder::file {
     using Base = f::DiskFolders::folder::file;
     explicit ObservedFile(Base file) : Base(std::move(file)) {}
+    ObservedFile(ObservedFile &&) noexcept = default;
+    ObservedFile &operator=(ObservedFile &&) noexcept = default;
+    ~ObservedFile() {
+        ++destructions;
+    }
+    inline static unsigned destructions = 0;
     inline static bool fail_guard = false;
     inline static unsigned writes = 0;
+    inline static bool fail_sync = false;
+    inline static unsigned syncs = 0;
+    auto sync() {
+        ++syncs;
+        if (std::exchange(fail_sync, false)) {
+            throw f::IoError(f::IoFault::sync_file, std::make_error_code(std::errc::io_error),
+                             f::IoSubject::system(f::SystemResource::address_space));
+        }
+        return Base::sync();
+    }
     void write_at(b::ByteOffset at, b::ByteView bytes) {
         ++writes;
         Base::write_at(at, bytes);
@@ -112,6 +128,7 @@ class MappedFailures : public ::testing::Test {
     }();
     void TearDown() override {
         ObservedFile::fail_guard = false;
+        ObservedFile::fail_sync = false;
         ObservedMapping::fail = false;
         ObservedFolder::fail_after_prepare = false;
         ObservedFolder::fail_remove = false;
@@ -121,6 +138,58 @@ class MappedFailures : public ::testing::Test {
         std::filesystem::remove_all(path);
     }
 };
+TEST_F(MappedFailures, FinalCurrentReadinessRetainsItsLastBackingPinUntilTokenDestruction) {
+    auto ready = [&] {
+        auto space = Space::create_unit(folder, settings());
+        space.record_boot();
+        auto replay = space.begin_current_replay(space.snapshot());
+        return space.prepare_current_ready(std::move(replay), space.snapshot().head());
+    }();
+    const auto before = ObservedFile::destructions;
+    EXPECT_EQ(std::move(ready).publish(), Space::Activation::ready);
+    EXPECT_EQ(ObservedFile::destructions, before);
+    EXPECT_EQ(std::move(ready).publish(), Space::Activation::consumed);
+    EXPECT_EQ(ObservedFile::destructions, before);
+}
+TEST_F(MappedFailures, ActivationSyncFailureLeavesCandidateUnavailableAndFinalStepDoesNoIo) {
+    auto spec = settings();
+    spec.initial_availability = m::Availability::rebuilding;
+    auto candidate = Space::create_unit(folder, spec);
+    candidate.record_boot();
+    auto token = candidate.prepare_activation(candidate.snapshot().head());
+    ObservedFile::fail_sync = true;
+    EXPECT_THROW(candidate.make_candidate_durable(token), f::IoError);
+    EXPECT_FALSE(token.durable());
+    EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::not_durable);
+    EXPECT_EQ(candidate.availability(), m::Availability::rebuilding);
+    EXPECT_THROW(Space::open(folder, spec), m::DatabaseRefused);
+    candidate.make_candidate_durable(token);
+    const auto writes = ObservedFile::writes, syncs = ObservedFile::syncs;
+    EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::ready);
+    EXPECT_EQ(ObservedFile::writes, writes);
+    EXPECT_EQ(ObservedFile::syncs, syncs);
+}
+TEST_F(MappedFailures, FailedOldReplacementSyncCannotAuthorizeCandidateActivation) {
+    auto old = Space::create_unit(folder, settings());
+    old.record_boot();
+    const auto root = old.snapshot();
+    auto spec = settings();
+    spec.set = c::WorkingSetId::from_uuid(b::Uuid::parse("00000000-0000-0000-0000-000000000003"));
+    spec.initial_availability = m::Availability::rebuilding;
+    spec.incarnation = root.lineage().incarnation.next();
+    spec.predecessor = root.identity();
+    auto candidate = Space::create_unit(folder, spec);
+    candidate.record_boot();
+    auto token = candidate.prepare_activation(candidate.snapshot().head());
+    candidate.make_candidate_durable(token);
+    ObservedFile::fail_sync = true;
+    EXPECT_THROW(old.mark_replaced_durable(token), f::IoError);
+    EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::missing_predecessor);
+    EXPECT_EQ(old.standing(), m::Standing::replaced);
+    EXPECT_EQ(old.availability(), m::Availability::rebuilding);
+    old.mark_replaced_durable(token);
+    EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::ready);
+}
 TEST_F(MappedFailures, MappingFailureAfterNamingCleansOwnedRootAndPreservesCause) {
     ObservedMapping::fail = true;
     try {

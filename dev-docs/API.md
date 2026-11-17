@@ -10,6 +10,7 @@ authority; no journal/model dependency or implicit writer lock is added.
 | --- | --- |
 | `types.h` | Unit configuration, semantic states, named refusals and seal results. |
 | `segment_header.h` | Canonical segment/root/seal codecs and Catalog kind readers. |
+| `root_codec.h` | Version 2 alternating head and lineage codecs and atomic capture. |
 | `address_table.h` | Direct process registry over Files-reserved storage. |
 | `segment_protocol.h` | Substitutable seal ordering over native or buffered images. |
 | `segment_files.h` | Traits, stable open context, files, mapping, admission, jobs and control. |
@@ -26,7 +27,7 @@ to arrange and remove their own fixture directories.
 
 `UnitSpec` carries Catalog's `NamingContext` (database, stem, unit and direct
 parents), `WorkingSetId`, generations' `Tier`, configured `SegmentSize`, and
-initial availability. One space holds one unit/tier. Segment numbers are local
+initial availability, incarnation and optional predecessor identity. One space holds one unit/tier. Segment numbers are local
 to that unit. Multiple spaces share the native process address registry.
 Different opens have different process identities and mappings.
 
@@ -85,7 +86,8 @@ over a stable `context*`:
 | `view` | Physical length/identity validation, cold attachment, required CRC admission, exact or provisional body bounds. Original I/O failures propagate. |
 | `address(ctx, number, offset)` | Unchecked admitted fast path through the base cache; a miss performs the same cold admission as `view`. |
 | `allocation_view`, `create` | Claim prepared capacity; no filesystem creation or cold directory probe during admitted allocation. |
-| `publication` | Aligned external atomic word; generations owns its pointer encoding. |
+| `publication` | Atomic-like load/store facade over alternating integrity-checked root heads; generations owns its opaque pointer encoding. |
+| `prepare_head` | Encode a private pending head and staged opaque journal anchor before the durability hook. No selectable head changes. |
 | `register_allocation`, `allocation_at` | Delegate process-private holder lookup to generations. |
 | `check_current` | Acquire checks before/after a current publication capture. Retained captures skip current readiness. |
 | `observe_snapshot` | Nonthrowing monotone publication-frontier observation. No mapping/protection or integrity work. |
@@ -125,18 +127,21 @@ published frontier and file-read seal records. It never guesses used extents
 from the last transaction's final offset.
 
 `record_boot`, `mark_rebuilding`, `mark_replaced` require caller writer authority.
-The replaced marker is permanent. `prepare_ready()` performs fallible checks
-after Shared has completed reconstruction and recorded its boot. Its move-only
-`ReadyActivation` token's rvalue `publish() noexcept` performs only the final
-release store and returns `ready`, `replaced`, or `consumed`. `publish_ready()`
-is a checked convenience combining preparation and publication.
+The replaced marker is permanent. Typed inspection, `stage_replay_anchor`,
+`prepare_activation`, `make_candidate_durable`, `mark_replaced_durable`,
+`confirm_predecessor` and nonthrowing `activate` form the version 2 Shared
+handoff. Exact signatures, ordered barriers, token ownership, recovery and
+return cases are specified in [ROOT_FORMAT_V2.md](ROOT_FORMAT_V2.md).
+Legacy `prepare_ready`/`publish_ready` wrap that preparation for first roots;
+they do not bypass predecessor proof.
 
 ## Wire layout
 
 Every number is big-endian. No host-order marker is stored. Catalog owns the
 immutable common header, identities, ancestry and working-set coordinates.
 All body/object offsets are absolute from the beginning of the file. Bodies
-start at 4096; the fixed root file has Files' 64 KiB mapping-unit length.
+start at 4096 in data segments and 8192 in root files; the fixed root file has
+Files' 64 KiB mapping-unit length.
 
 The segment kind header is 80 bytes: 8-byte kind signature, 8-byte capacity,
 2-byte number, 2-byte tier, four reserved bytes, CRC-32C over the first 24 bytes,
@@ -146,11 +151,12 @@ generation, reserved word, CRC-32C over its first 40 bytes and reserved word.
 Contents length is `used_end - 4096`. A failed seal CRC means unsealed; a
 CRC-valid impossible extent is damage. Physical EOF always remains capacity.
 
-The root kind header is 256 bytes: signature/capacity/tier and immutable CRC
-in its first 32 bytes; atomic publication, replaced and readiness words at
-relative offsets 32, 40 and 48; a boot record at offset 64 containing length,
-up to 64 identity bytes and its own CRC. The first generation descriptor lives
-in the root body and is built by generations before Catalog publishes the name.
+Root kind major version 2 ends at absolute 8192 and contains a 256-byte static
+prefix, alternating transaction heads in the first two 4 KiB blocks and two
+CRC-protected lineage records. Its exact layout and compatibility policy are
+in [ROOT_FORMAT_V2.md](ROOT_FORMAT_V2.md). The first descriptor is built by
+generations before Catalog publishes the name. Data-segment kind version 1
+is unchanged.
 
 The native address registry covers addresses below 2^48, one entry per 4 MiB
 slice, reserving 512 MiB through Files. Windows commits that table; Unix uses

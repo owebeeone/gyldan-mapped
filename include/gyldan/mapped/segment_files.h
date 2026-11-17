@@ -3,6 +3,7 @@
 #include <gyldan/generations/allocation_index.h>
 #include <gyldan/mapped/address_table.h>
 #include <gyldan/mapped/segment_protocol.h>
+#include <map>
 
 namespace gyldan::mapped {
 template <class Folder = files::DiskFolders::folder, class Mapping = files::Mapping,
@@ -30,6 +31,11 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         context *space;
         SegmentNumber segment;
         base::ByteOffset offset;
+    };
+    struct FileBinding {
+        files::FileName name;
+        files::PhysicalFile physical;
+        catalog::FileId file;
     };
 
   private:
@@ -91,11 +97,18 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         std::optional<File> root_file;
         std::optional<Mapping> root_mapping;
         std::unique_ptr<detail::AddressRegistration> root_registration;
+        std::map<std::uint16_t, FileBinding> bindings;
         std::vector<Segment *> prepared;
         std::optional<AllocationMark> prepared_frontier;
         bool preparing = false;
         std::atomic<bool> quarantined{false};
         std::atomic<std::uint16_t> frontier{0};
+        std::optional<ReplayAnchor> staged_anchor;
+        std::optional<RootHead> pending_head;
+        detail::RootBytes<detail::head_bytes> pending_bytes{};
+        bool activation_prepared = false;
+        bool control_only = false;
+        bool current_replay = false;
         context(Folder source, UnitSpec settings, Access mode, typename Traits::boot boots,
                 typename Traits::uuids ids)
             : folder(std::move(source)), spec(std::move(settings)), access(mode),
@@ -113,7 +126,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     static catalog::CommonHeader header(context *s, bool root, SegmentNumber number) {
         const auto &handle = s->spec.naming.handle;
         return {root ? catalog::FileKind::root() : catalog::FileKind::segment(),
-                {catalog::MajorVersion::of(1), catalog::MinorVersion::of(0)},
+                {catalog::MajorVersion::of(root ? 2 : 1), catalog::MinorVersion::of(0)},
                 catalog::CommonVersion::current(),
                 handle.database,
                 catalog::FileId::from_uuid(s->uuids.next()),
@@ -149,6 +162,45 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         catalog::HeaderLayout layout;
         base::Bytes kind;
     };
+    static void refresh_bindings(context *s) {
+        Catalog catalog(s->folder, kind_readers());
+        const auto inventory = catalog.scan();
+        std::map<std::uint16_t, FileBinding> bindings;
+        if (const auto *database = inventory.database(s->spec.naming.handle.database)) {
+            for (const auto &item : database->files()) {
+                if (item.header.unit != s->spec.naming.handle.unit ||
+                    item.header.coordinates.working_set() != s->spec.set ||
+                    (item.header.role != catalog::FileRole::unit_root &&
+                     item.header.role != catalog::FileRole::unit_segment)) {
+                    continue;
+                }
+                std::uint16_t number = 0;
+                if (item.header.role == catalog::FileRole::unit_segment) {
+                    const auto coordinate = item.header.coordinates.segment_number();
+                    if (!coordinate || detail::raw(*coordinate) == 0 ||
+                        detail::raw(*coordinate) > 65535) {
+                        throw DatabaseRefused(Refusal::wrong_number);
+                    }
+                    number = static_cast<std::uint16_t>(detail::raw(*coordinate));
+                }
+                auto found = bindings.find(number);
+                if (found != bindings.end() && (found->second.physical != item.physical ||
+                                                found->second.file != item.header.file)) {
+                    throw DatabaseRefused(Refusal::wrong_number);
+                }
+                bindings.insert_or_assign(number,
+                                          FileBinding{item.name, item.physical, item.header.file});
+            }
+        }
+        s->bindings = std::move(bindings);
+    }
+    static files::FileName existing_name(context *s, bool root, SegmentNumber number) {
+        if (!s->control_only) {
+            refresh_bindings(s);
+        }
+        const auto found = s->bindings.find(detail::raw(number));
+        return found == s->bindings.end() ? name_for(s, root, number) : found->second.name;
+    }
     static HeaderRead read_header(context *s, File &file, bool root, SegmentNumber number) {
         auto bytes = file.read(base::ByteOffset::zero(), catalog::fixed_prefix_size());
         auto readers = kind_readers();
@@ -189,7 +241,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             throw DatabaseRefused(Refusal::wrong_number, number);
         }
         const auto layout = *decoded.layout;
-        if (detail::raw(layout.body) > detail::first_object) {
+        if (detail::raw(layout.body) > (root ? detail::root_first_object : detail::first_object)) {
             throw DatabaseRefused(Refusal::damaged, number);
         }
         return {
@@ -210,11 +262,26 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         }
     }
     static void attach_root(context *s) {
-        auto file = s->folder.open(name_for(s, true, SegmentNumber::control()),
+        auto file = s->folder.open(existing_name(s, true, SegmentNumber::control()),
                                    {s->access == Access::reader ? files::FileAccess::read_only
                                                                 : files::FileAccess::read_write});
         auto read = read_header(s, file, true, SegmentNumber::control());
+        if (const auto found = s->bindings.find(0);
+            found != s->bindings.end() &&
+            (found->second.physical != file.physical() || found->second.file != read.common.file)) {
+            throw DatabaseRefused(Refusal::damaged);
+        }
         validate_root_header(read.kind, s->spec.tier, s->spec.capacity);
+        const auto root = read_root_kind(read.common, read.kind);
+        if (!s->control_only && root.standing() == Standing::replaced) {
+            throw DatabaseRefused(Refusal::replaced);
+        }
+        if (detail::raw(read.layout.body) != detail::root_first_object ||
+            detail::get(read.kind, 18, 2) != detail::raw(read.layout.kind.from) ||
+            root.lineage().incarnation != s->spec.incarnation ||
+            root.lineage().predecessor != s->spec.predecessor) {
+            throw DatabaseRefused(Refusal::invalid_lineage);
+        }
         if (file.length() != Mapping::unit()) {
             throw DatabaseRefused(Refusal::wrong_length);
         }
@@ -227,7 +294,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         s->root_layout = read.layout;
         s->root_file.emplace(std::move(file));
         s->root_mapping.emplace(std::move(mapping));
-        if (word(s, detail::replaced_offset).load(std::memory_order_acquire) != 0) {
+        if (!s->control_only &&
+            word(s, detail::replaced_offset).load(std::memory_order_acquire) != 0) {
             throw DatabaseRefused(Refusal::replaced);
         }
         if (detail::get(read.kind, detail::ready_offset) > 1) {
@@ -248,7 +316,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (existing && existing->mapping) {
             return *existing;
         }
-        auto name = name_for(s, false, number);
+        auto name = existing_name(s, false, number);
         auto inspected = s->folder.open(name, {files::FileAccess::read_only});
         auto read = read_header(s, inspected, false, number);
         auto kind = read_segment_header(read.kind);
@@ -265,6 +333,11 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                                detail::raw(number) < s->frontier.load(std::memory_order_acquire);
         const bool can_write = s->access != Access::reader && !immutable;
         const auto physical = inspected.physical();
+        if (const auto found = s->bindings.find(detail::raw(number));
+            found != s->bindings.end() &&
+            (found->second.physical != physical || found->second.file != read.common.file)) {
+            throw DatabaseRefused(Refusal::damaged, number);
+        }
         if (existing &&
             (existing->physical != physical || existing->common.file != read.common.file)) {
             throw DatabaseRefused(Refusal::wrong_number, number);
@@ -382,27 +455,60 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                                            std::move(boot), std::move(uuids));
         Catalog catalog(s->folder, kind_readers());
         auto common = header(s.get(), true, SegmentNumber::control());
-        auto kind = encode_root_header(s->spec.tier, s->spec.capacity);
+        if ((s->spec.incarnation == Incarnation::first()) != !s->spec.predecessor ||
+            (s->spec.predecessor && s->spec.initial_availability != Availability::rebuilding)) {
+            throw DatabaseRefused(Refusal::invalid_lineage);
+        }
+        auto readers = kind_readers();
+        const auto placeholder =
+            base::Bytes(detail::root_first_object - detail::root_common_limit, 0);
+        const auto common_size = static_cast<std::size_t>(detail::raw(
+            catalog::encode_header(common, placeholder, readers.registry()).layout.kind.from));
+        if (common_size > detail::root_common_limit) {
+            throw DatabaseRefused(Refusal::unsupported_format);
+        }
+        auto kind = encode_root_header(s->spec.tier, s->spec.capacity, common_size);
+        kind.resize(static_cast<std::size_t>(detail::root_first_object) - common_size, 0);
         if (s->spec.initial_availability == Availability::rebuilding) {
             detail::put(kind, detail::ready_offset, 0);
             s->access = Access::rebuilding;
         }
-        alignas(8)
-            std::array<std::byte, detail::first_object + sizeof(generations::AllocationMetadata) +
-                                      sizeof(generations::GenerationDescriptor)>
-                image{};
+        alignas(8) std::array<std::byte, detail::root_first_object +
+                                             sizeof(generations::AllocationMetadata) +
+                                             sizeof(generations::GenerationDescriptor)>
+            image{};
+        std::array<std::byte, 8> publication{};
         generations::initialize_database_image<SegmentFiles>(
-            image, std::span<std::byte>(
-                       reinterpret_cast<std::byte *>(kind.data() + detail::publication_offset),
-                       sizeof(std::uint64_t)));
+            image, publication, base::ByteOffset::at(detail::root_first_object));
+        std::array<std::uint8_t, 8> address{};
+        std::memcpy(address.data(), publication.data(), 8);
+        const RootHead first{HeadSequence::first(),
+                             generations::PublicationAddress::from_bytes(address),
+                             GenerationNumber::first(),
+                             {}};
+        const auto head_bytes = detail::encode_head(first, common.file);
+        std::copy(head_bytes.begin(), head_bytes.end(),
+                  kind.begin() +
+                      static_cast<std::ptrdiff_t>(detail::head_offsets[0] - common_size));
+        RootLineage lineage;
+        lineage.incarnation = s->spec.incarnation;
+        lineage.predecessor = s->spec.predecessor;
+        if (s->spec.initial_availability == Availability::ready) {
+            lineage.phase = RootPhase::active;
+            lineage.intent = first;
+        }
+        const auto lineage_bytes = detail::encode_lineage(lineage, detail::root_identity(common));
+        std::copy(lineage_bytes.begin(), lineage_bytes.end(),
+                  kind.begin() +
+                      static_cast<std::ptrdiff_t>(detail::lineage_offsets[0] - common_size));
         std::optional<files::PhysicalFile> created_identity;
         auto created =
             catalog.create_file(s->spec.naming, common, kind, [&](File &file, const auto &) {
                 file.allocate(Mapping::unit());
-                file.write_at(base::ByteOffset::at(detail::first_object),
+                file.write_at(base::ByteOffset::at(detail::root_first_object),
                               base::ByteView(reinterpret_cast<const std::uint8_t *>(
-                                                 image.data() + detail::first_object),
-                                             image.size() - detail::first_object));
+                                                 image.data() + detail::root_first_object),
+                                             image.size() - detail::root_first_object));
                 created_identity = file.physical();
             });
         if (created.outcome != files::Creation::created) {
@@ -467,6 +573,32 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         }
         return result;
     }
+    static SegmentFiles open_control(Folder folder, UnitSpec spec,
+                                     const catalog::KnownFile &observed,
+                                     Access access = Access::rebuilding,
+                                     typename Traits::boot boot = {},
+                                     typename Traits::uuids uuids = {}) {
+        if (access != Access::rebuilding) {
+            throw DatabaseRefused(Refusal::control_only);
+        }
+        auto s = std::make_shared<context>(std::move(folder), std::move(spec), access,
+                                           std::move(boot), std::move(uuids));
+        {
+            auto file = s->folder.open(observed.name, {files::FileAccess::read_only});
+            const auto root = inspect_root<Mapping>(file, observed);
+            if (root.identity().database != s->spec.naming.handle.database ||
+                root.identity().unit != s->spec.naming.handle.unit ||
+                root.identity().set != s->spec.set ||
+                root.lineage().incarnation != s->spec.incarnation ||
+                root.lineage().predecessor != s->spec.predecessor) {
+                throw DatabaseRefused(Refusal::invalid_lineage);
+            }
+        }
+        s->control_only = true;
+        s->bindings.emplace(0, FileBinding{observed.name, observed.physical, observed.header.file});
+        attach_root(s.get());
+        return SegmentFiles(std::move(s));
+    }
     std::shared_ptr<context> pin() const noexcept {
         return state_;
     }
@@ -479,8 +611,66 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     static SegmentSize capacity(context *s) noexcept {
         return s->spec.capacity;
     }
-    static auto publication(context *s) noexcept {
-        return word(s, detail::publication_offset);
+    static RootHead current_head(context *s) {
+        return detail::load_live_head(
+            s->root_mapping->base(), s->root_common->file,
+            static_cast<std::size_t>(detail::raw(s->root_layout->kind.from)) +
+                detail::publication_offset);
+    }
+    class Publication {
+        context *state_;
+
+      public:
+        explicit Publication(context *state) noexcept : state_(state) {}
+        std::uint64_t load(std::memory_order = std::memory_order_seq_cst) const {
+            const auto head = current_head(state_);
+            std::uint64_t word_value;
+            std::memcpy(&word_value, head.address.bytes().data(), 8);
+            return word_value;
+        }
+        void store(std::uint64_t value,
+                   std::memory_order = std::memory_order_seq_cst) const noexcept {
+            auto *s = state_;
+            std::uint64_t expected = 0;
+            if (s->pending_head) {
+                std::memcpy(&expected, s->pending_head->address.bytes().data(), 8);
+            }
+            if (!s->pending_head || expected != value) {
+                std::terminate();
+            }
+            const auto slot = detail::head_offsets[detail::head_index(s->pending_head->sequence)];
+            detail::store_head_words(s->root_mapping->base() + slot, s->pending_bytes);
+            word(s, detail::publication_offset)
+                .store(generations::detail::wire(detail::raw(s->pending_head->sequence)),
+                       std::memory_order_release);
+        }
+    };
+    static Publication publication(context *s) noexcept {
+        return Publication(s);
+    }
+    void stage_replay_anchor(std::optional<ReplayAnchor> anchor) {
+        auto *s = state_.get();
+        writable(s);
+        if (s->pending_head || s->activation_prepared) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
+        s->staged_anchor = std::move(anchor);
+    }
+    static void prepare_head(context *s, generations::PublicationAddress address,
+                             GenerationNumber generation) {
+        writable(s);
+        if (s->activation_prepared) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
+        if (s->pending_head) {
+            if (s->pending_head->address != address || s->pending_head->generation != generation) {
+                throw DatabaseRefused(Refusal::activation_changed);
+            }
+            return;
+        }
+        const RootHead next{current_head(s).sequence.next(), address, generation, s->staged_anchor};
+        s->pending_bytes = detail::encode_head(next, s->root_common->file);
+        s->pending_head = next;
     }
     static void observe_snapshot(context *s, AllocationMark mark) noexcept {
         auto old = s->frontier.load(std::memory_order_relaxed);
@@ -490,6 +680,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         }
     }
     static void check_current(context *s) {
+        if (s->control_only) {
+            throw DatabaseRefused(Refusal::control_only);
+        }
         if (word(s, detail::replaced_offset).load(std::memory_order_acquire) != 0) {
             throw DatabaseRefused(Refusal::replaced);
         }
@@ -501,6 +694,32 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (readiness != 1 && s->access != Access::rebuilding) {
             throw DatabaseRefused(Refusal::rebuilding);
         }
+    }
+    static void check_writer_current(context *s) {
+        if (s->activation_prepared) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
+        if (!s->current_replay) {
+            check_current(s);
+            return;
+        }
+        if (s->control_only) {
+            throw DatabaseRefused(Refusal::control_only);
+        }
+        if (word(s, detail::replaced_offset).load(std::memory_order_acquire) != 0) {
+            throw DatabaseRefused(Refusal::replaced);
+        }
+    }
+    template <generations::Checking Check>
+    static generations::Snapshot<SegmentFiles, Check> writer_snapshot(const SegmentFiles &space) {
+        auto *s = space.context_handle();
+        check_writer_current(s);
+        if (!s->current_replay) {
+            return generations::Snapshot<SegmentFiles, Check>::latest(space);
+        }
+        auto result = generations::Snapshot<SegmentFiles, Check>::candidate(space);
+        check_writer_current(s);
+        return result;
     }
     MappingState state(SegmentNumber number) const noexcept {
         if (number == SegmentNumber::control()) {
@@ -515,7 +734,11 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (number == SegmentNumber::control()) {
             return generations::SegmentView::whole(s->root_mapping->base(),
                                                    SegmentSize::of(Mapping::unit()))
+                .body_start(base::ByteOffset::at(detail::root_first_object))
                 .metadata(number, s->spec.tier, SegmentSize::of(Mapping::unit()));
+        }
+        if (s->control_only) {
+            throw DatabaseRefused(Refusal::control_only, number);
         }
         auto *segment = s->slots[detail::raw(number)].load(std::memory_order_acquire);
         if (!segment || !segment->admitted.load(std::memory_order_acquire)) {
@@ -575,6 +798,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             throw DatabaseRefused(Refusal::not_segment, number);
         }
         auto *s = state_.get();
+        if (s->activation_prepared) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
         std::lock_guard guard(s->cold);
         auto *segment = s->slots[detail::raw(number)].load(std::memory_order_acquire);
         if (!segment || !segment->mapping) {
@@ -617,7 +843,10 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     void prepare_segment(SegmentNumber number) {
         auto *s = state_.get();
         writable(s);
-        check_current(s);
+        if (s->activation_prepared) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
+        check_writer_current(s);
         if (number == SegmentNumber::control()) {
             throw generations::SegmentRefused(generations::SegmentRefusal::number_taken);
         }
@@ -670,6 +899,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         }
     }
     static generations::SegmentView allocation_view(context *s, SegmentNumber number) {
+        if (s->activation_prepared) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
         if (s->slots[detail::raw(number)].load(std::memory_order_acquire) == nullptr) {
             return generations::SegmentView::unknown();
         }
@@ -730,7 +962,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                                     AllocationMark frontier,
                                     std::span<const generations::FrozenExtent> extents) {
         writable(s);
-        check_current(s);
+        check_writer_current(s);
         s->prepared.reserve(extents.size());
         s->prepared_frontier = frontier;
         for (auto extent : extents) {
@@ -756,6 +988,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         static_cast<void>(frontier);
     }
     static void publication_succeeded(context *s) noexcept {
+        s->pending_head.reset();
+        s->staged_anchor.reset();
         for (auto *segment : s->prepared) {
             segment->logically_sealed.store(true, std::memory_order_release);
             segment->job.store(JobPhase::queued, std::memory_order_release);
@@ -768,6 +1002,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         }
     }
     static void abandon_publication(context *s) noexcept {
+        s->pending_head.reset();
+        s->staged_anchor.reset();
         if (s->preparing) {
             s->quarantined.store(true, std::memory_order_release);
         }
@@ -964,7 +1200,10 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         refresh_seals(state_.get(), frontier);
     }
     static void begin_write(context *s, AllocationMark frontier) {
-        check_current(s);
+        if (s->activation_prepared) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
+        check_writer_current(s);
         refresh_seals(s, frontier);
     }
     Trust trust() const {
@@ -989,6 +1228,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     void record_boot() {
         auto *s = state_.get();
         writable(s);
+        if (s->activation_prepared) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
         const auto boot = s->boot.current();
         base::Bytes bytes(detail::boot_bytes, 0);
         detail::put(bytes, 0, boot.bytes().size());
@@ -1007,39 +1249,352 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         writable(state_.get());
         word(state_.get(), detail::ready_offset).store(0, std::memory_order_release);
     }
-    enum class Activation { ready, replaced, consumed };
-    class ReadyActivation {
+    RootSnapshot snapshot() const {
+        auto *s = state_.get();
+        auto bytes =
+            s->root_file->read(s->root_layout->kind.from,
+                               base::ByteCount::bytes(detail::root_first_object -
+                                                      detail::raw(s->root_layout->kind.from)));
+        const auto head = current_head(s);
+        const auto encoded = detail::encode_head(head, s->root_common->file);
+        const auto common_size = static_cast<std::size_t>(detail::raw(s->root_layout->kind.from));
+        // Mapped publication is authoritative for live heads. File writes and
+        // mapped writes need not be coherent on every supported filesystem.
+        for (const auto offset : detail::head_offsets) {
+            std::copy(encoded.begin(), encoded.end(),
+                      bytes.begin() + static_cast<std::ptrdiff_t>(offset - common_size));
+        }
+        detail::put(bytes, detail::ready_offset,
+                    generations::detail::wire(
+                        word(s, detail::ready_offset).load(std::memory_order_acquire)));
+        detail::put(bytes, detail::replaced_offset,
+                    generations::detail::wire(
+                        word(s, detail::replaced_offset).load(std::memory_order_acquire)));
+        return read_root_kind(*s->root_common, bytes);
+    }
+    RootIdentity root_identity() const {
+        return detail::root_identity(*state_->root_common);
+    }
+    enum class Activation { ready, replaced, consumed, not_durable, changed, missing_predecessor };
+    class CurrentReplay {
         friend class SegmentFiles;
         std::shared_ptr<context> state_;
-        explicit ReadyActivation(std::shared_ptr<context> state) : state_(std::move(state)) {}
+        RootLineage lineage_;
+        CurrentReplay(std::shared_ptr<context> state, RootLineage lineage)
+            : state_(std::move(state)), lineage_(std::move(lineage)) {}
 
       public:
-        ReadyActivation(const ReadyActivation &) = delete;
-        ReadyActivation(ReadyActivation &&) = default;
+        CurrentReplay(const CurrentReplay &) = delete;
+        CurrentReplay &operator=(const CurrentReplay &) = delete;
+        CurrentReplay(CurrentReplay &&) noexcept = default;
+        CurrentReplay &operator=(CurrentReplay &&) = delete;
+        ~CurrentReplay() {
+            if (state_) {
+                state_->current_replay = false;
+            }
+        }
+    };
+    class CurrentReplayReady {
+        friend class SegmentFiles;
+        std::shared_ptr<context> state_;
+        std::uint64_t epoch_;
+        bool consumed_ = false;
+        explicit CurrentReplayReady(std::shared_ptr<context> state)
+            : state_(std::move(state)),
+              epoch_(
+                  word(state_.get(), detail::publication_offset).load(std::memory_order_acquire)) {}
+
+      public:
+        CurrentReplayReady(const CurrentReplayReady &) = delete;
+        CurrentReplayReady &operator=(const CurrentReplayReady &) = delete;
+        CurrentReplayReady(CurrentReplayReady &&) noexcept = default;
+        CurrentReplayReady &operator=(CurrentReplayReady &&) = delete;
+        ~CurrentReplayReady() {
+            if (state_ && !consumed_) {
+                state_->activation_prepared = false;
+                state_->current_replay = false;
+            }
+        }
         Activation publish() && noexcept {
-            auto pin = std::move(state_);
-            if (!pin) {
+            if (!state_ || consumed_) {
                 return Activation::consumed;
             }
-            auto *s = pin.get();
+            consumed_ = true;
+            // Keep the backing pin in this object. Releasing its last pin
+            // here could unmap/close native resources after visibility.
+            auto *s = state_.get();
+            s->activation_prepared = false;
+            s->current_replay = false;
             if (word(s, detail::replaced_offset).load(std::memory_order_acquire) != 0) {
                 return Activation::replaced;
+            }
+            if (word(s, detail::publication_offset).load(std::memory_order_acquire) != epoch_) {
+                return Activation::changed;
             }
             word(s, detail::ready_offset)
                 .store(generations::detail::wire(1), std::memory_order_release);
             return Activation::ready;
         }
     };
-    ReadyActivation prepare_ready() {
-        writable(state_.get());
-        if (word(state_.get(), detail::replaced_offset).load(std::memory_order_acquire) != 0) {
-            throw DatabaseRefused(Refusal::replaced);
+    CurrentReplay begin_current_replay(const RootSnapshot &observed) {
+        auto *s = state_.get();
+        writable(s);
+        if (s->control_only || s->current_replay || s->activation_prepared || s->pending_head) {
+            throw DatabaseRefused(Refusal::activation_changed);
         }
-        if (trust() != Trust::trusted) {
-            throw DatabaseRefused(Refusal::damaged);
+        const auto root = snapshot();
+        if (root.availability() != Availability::ready || root.standing() != Standing::current ||
+            observed.availability() != Availability::ready ||
+            observed.standing() != Standing::current || root.identity() != observed.identity() ||
+            root.head() != observed.head() || root.lineage() != observed.lineage() ||
+            root.common() != observed.common() || root.lineage().phase != RootPhase::active ||
+            trust() != Trust::trusted) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
+        CurrentReplay token(state_, root.lineage());
+        s->current_replay = true;
+        word(s, detail::ready_offset).store(0, std::memory_order_release);
+        return token;
+    }
+    CurrentReplayReady prepare_current_ready(CurrentReplay &&token, const RootHead &final_head) {
+        auto *s = state_.get();
+        writable(s);
+        if (token.state_.get() != s || !s->current_replay || s->activation_prepared ||
+            s->pending_head) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
+        const auto root = snapshot();
+        if (root.head() != final_head || root.lineage() != token.lineage_ ||
+            root.standing() != Standing::current ||
+            root.availability() != Availability::rebuilding || trust() != Trust::trusted) {
+            throw DatabaseRefused(Refusal::activation_changed);
         }
         static_cast<void>(generations::Snapshot<SegmentFiles>::candidate(*this));
-        return ReadyActivation(state_);
+        CurrentReplayReady ready(state_);
+        s->activation_prepared = true;
+        token.state_.reset();
+        return ready;
+    }
+    Activation complete_current_replay(CurrentReplay &&token, const RootHead &final_head) {
+        auto ready = prepare_current_ready(std::move(token), final_head);
+        return std::move(ready).publish();
+    }
+    class ActivationToken {
+        friend class SegmentFiles;
+        std::shared_ptr<context> state_;
+        RootHead head_;
+        RootLineage lineage_;
+        std::uint64_t epoch_;
+        bool durable_ = false;
+        bool predecessor_durable_ = false;
+        ActivationToken(std::shared_ptr<context> state, RootHead head, RootLineage lineage)
+            : state_(std::move(state)), head_(std::move(head)), lineage_(std::move(lineage)),
+              epoch_(
+                  word(state_.get(), detail::publication_offset).load(std::memory_order_acquire)) {}
+
+      public:
+        ActivationToken(const ActivationToken &) = delete;
+        ActivationToken &operator=(const ActivationToken &) = delete;
+        ActivationToken(ActivationToken &&) noexcept = default;
+        ActivationToken &operator=(ActivationToken &&) = delete;
+        ~ActivationToken() {
+            if (state_) {
+                state_->activation_prepared = false;
+            }
+        }
+        const RootHead &head() const noexcept {
+            return head_;
+        }
+        const RootLineage &lineage() const noexcept {
+            return lineage_;
+        }
+        RootIdentity identity() const {
+            return detail::root_identity(*state_->root_common);
+        }
+        bool durable() const noexcept {
+            return durable_;
+        }
+    };
+    ActivationToken prepare_activation(const RootHead &final_head) {
+        auto *s = state_.get();
+        writable(s);
+        if (s->control_only) {
+            throw DatabaseRefused(Refusal::control_only);
+        }
+        if (s->activation_prepared || s->pending_head ||
+            availability() != Availability::rebuilding) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
+        if (standing() == Standing::replaced) {
+            throw DatabaseRefused(Refusal::replaced);
+        }
+        const auto root = snapshot();
+        if (root.standing() == Standing::replaced || root.head() != final_head ||
+            trust() != Trust::trusted) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
+        static_cast<void>(generations::Snapshot<SegmentFiles>::candidate(*this));
+        auto lineage = root.lineage();
+        if (lineage.phase != RootPhase::active || lineage.intent != final_head) {
+            lineage.revision = lineage.revision.next();
+        }
+        lineage.phase = RootPhase::active;
+        lineage.intent = final_head;
+        {
+            std::lock_guard guard(s->cold);
+            for (const auto &segment : s->owned) {
+                if (!segment->mapping) {
+                    auto &attached = attach_locked(s, segment->registration.number);
+                    admit(attached);
+                }
+            }
+        }
+        ActivationToken token(state_, final_head, std::move(lineage));
+        s->activation_prepared = true;
+        return token;
+    }
+    void make_candidate_durable(ActivationToken &token) {
+        auto *s = state_.get();
+        writable(s);
+        if (token.state_.get() != s || availability() != Availability::rebuilding ||
+            standing() == Standing::replaced || current_head(s) != token.head_) {
+            throw DatabaseRefused(Refusal::activation_changed);
+        }
+        token.durable_ = false;
+        const auto lineage = detail::encode_lineage(token.lineage_, token.identity());
+        const auto head = detail::encode_head(token.head_, token.identity().file);
+        for (const auto &segment : s->owned) {
+            if (segment->mapping) {
+                segment->mapping->make_durable(base::ByteOffset::zero(),
+                                               segment->mapping->length());
+            }
+        }
+        s->root_mapping->make_durable(base::ByteOffset::zero(), s->root_mapping->length());
+        s->root_file->write_at(
+            base::ByteOffset::at(detail::head_offsets[detail::head_index(token.head_.sequence)]),
+            head);
+        s->root_file->write_at(
+            base::ByteOffset::at(
+                detail::lineage_offsets[detail::lineage_index(token.lineage_.revision)]),
+            lineage);
+        s->root_file->sync();
+        token.durable_ = true;
+    }
+
+  private:
+    void mark_replaced_snapshot(const RootSnapshot &successor) {
+        auto *s = state_.get();
+        writable(s);
+        const auto own = snapshot();
+        const auto successor_id = successor.identity();
+        if (successor.lineage().predecessor != own.identity() ||
+            successor.lineage().incarnation != own.lineage().incarnation.next() ||
+            successor_id.database != own.identity().database ||
+            successor_id.unit != own.identity().unit || successor_id.set == own.identity().set ||
+            successor_id.file == own.identity().file ||
+            successor.lineage().phase != RootPhase::active ||
+            successor.lineage().intent != successor.head() ||
+            successor.availability() != Availability::rebuilding ||
+            successor.standing() != Standing::current) {
+            throw DatabaseRefused(Refusal::invalid_lineage);
+        }
+        const SuccessorEvidence evidence{successor_id, successor.lineage().incarnation,
+                                         successor.head()};
+        auto lineage = own.lineage();
+        if (!lineage.intent || lineage.phase == RootPhase::prepared) {
+            throw DatabaseRefused(Refusal::invalid_lineage);
+        }
+        if (lineage.successor && lineage.successor != evidence) {
+            throw DatabaseRefused(Refusal::invalid_lineage);
+        }
+        if (!lineage.successor) {
+            lineage.revision = lineage.revision.next();
+        }
+        lineage.phase = RootPhase::replaced;
+        lineage.successor = evidence;
+        const auto bytes = detail::encode_lineage(lineage, own.identity());
+        std::array<std::uint8_t, 16> flags{};
+        detail::root_put(flags, 0, 1);
+        word(s, detail::ready_offset).store(0, std::memory_order_release);
+        word(s, detail::replaced_offset)
+            .store(generations::detail::wire(1), std::memory_order_release);
+        s->root_file->write_at(
+            s->root_layout->kind.from + base::ByteCount::bytes(detail::replaced_offset), flags);
+        s->root_file->write_at(
+            base::ByteOffset::at(detail::lineage_offsets[detail::lineage_index(lineage.revision)]),
+            bytes);
+        s->root_file->sync();
+    }
+
+  public:
+    void mark_replaced_durable(ActivationToken &successor) {
+        if (!successor.state_ || !successor.durable_) {
+            throw DatabaseRefused(Refusal::activation_not_durable);
+        }
+        SegmentFiles candidate(successor.state_);
+        mark_replaced_snapshot(candidate.snapshot());
+        successor.predecessor_durable_ = true;
+    }
+    void confirm_predecessor(ActivationToken &token, File &file,
+                             const catalog::KnownFile &observed) {
+        // A visible replacement record from an interrupted same-boot process
+        // is not itself evidence of a completed durability barrier.
+        file.sync();
+        const auto predecessor = inspect_root<Mapping>(file, observed);
+        if (token.state_.get() != state_.get() || !token.lineage_.predecessor ||
+            *token.lineage_.predecessor != predecessor.identity() ||
+            predecessor.standing() != Standing::replaced ||
+            predecessor.lineage().phase != RootPhase::replaced ||
+            predecessor.lineage().successor !=
+                SuccessorEvidence{token.identity(), token.lineage_.incarnation, token.head_}) {
+            throw DatabaseRefused(Refusal::invalid_lineage);
+        }
+        token.predecessor_durable_ = true;
+    }
+    Activation activate(ActivationToken &&token) noexcept {
+        if (!token.state_) {
+            return Activation::consumed;
+        }
+        auto *s = state_.get();
+        if (token.state_.get() != s) {
+            return Activation::changed;
+        }
+        if (!token.durable_) {
+            return Activation::not_durable;
+        }
+        if (token.lineage_.predecessor && !token.predecessor_durable_) {
+            return Activation::missing_predecessor;
+        }
+        if (word(s, detail::replaced_offset).load(std::memory_order_acquire) != 0) {
+            return Activation::replaced;
+        }
+        if (word(s, detail::publication_offset).load(std::memory_order_acquire) != token.epoch_) {
+            return Activation::changed;
+        }
+        word(s, detail::ready_offset)
+            .store(generations::detail::wire(1), std::memory_order_release);
+        s->activation_prepared = false;
+        token.state_.reset();
+        return Activation::ready;
+    }
+    class ReadyActivation {
+        friend class SegmentFiles;
+        std::shared_ptr<context> state_;
+        ActivationToken token_;
+        ReadyActivation(SegmentFiles space, ActivationToken token)
+            : state_(space.pin()), token_(std::move(token)) {}
+
+      public:
+        ReadyActivation(const ReadyActivation &) = delete;
+        ReadyActivation(ReadyActivation &&) = default;
+        Activation publish() && noexcept {
+            return SegmentFiles(state_).activate(std::move(token_));
+        }
+    };
+    ReadyActivation prepare_ready() {
+        auto token = prepare_activation(current_head(state_.get()));
+        make_candidate_durable(token);
+        return ReadyActivation(*this, std::move(token));
     }
     void publish_ready() {
         auto prepared = prepare_ready();
@@ -1049,6 +1604,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     }
     void mark_replaced() {
         writable(state_.get());
+        word(state_.get(), detail::ready_offset).store(0, std::memory_order_release);
         word(state_.get(), detail::replaced_offset)
             .store(generations::detail::wire(1), std::memory_order_release);
     }

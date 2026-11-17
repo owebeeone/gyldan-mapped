@@ -64,7 +64,290 @@ class MappedDisk : public ::testing::Test {
         }
         throw std::logic_error("missing test segment");
     }
+    c::KnownFile root_info(c::WorkingSetId set = spec().set) {
+        c::Catalog<c::CatalogTraits<f::DiskFolders::folder>> catalog(folder, m::kind_readers());
+        auto inventory = catalog.scan();
+        if (const auto *database = inventory.database(spec().naming.handle.database)) {
+            for (const auto &item : database->files()) {
+                if (item.header.role == c::FileRole::unit_root &&
+                    item.header.coordinates.working_set() == set) {
+                    return item;
+                }
+            }
+        }
+        throw std::logic_error("missing test root");
+    }
 };
+TEST_F(MappedDisk, TypedRootInspectionPreservesCommonHeaderAndAllocatorSettings) {
+    const auto known = root_info();
+    auto file = folder.open(known.name, {f::FileAccess::read_only});
+    const auto root = m::inspect_root(file, known);
+    EXPECT_EQ(root.identity(), space->root_identity());
+    EXPECT_EQ(root.common(), known.header);
+    EXPECT_EQ(root.head().sequence, m::HeadSequence::first());
+    EXPECT_EQ(root.head().address, g::Snapshot<Space>::latest(*space).address());
+    EXPECT_EQ(root.lineage().phase, m::RootPhase::active);
+    EXPECT_EQ(root.lineage().intent, root.head());
+    EXPECT_EQ(root.unit_spec(spec().naming).tier, spec().tier);
+    EXPECT_EQ(root.unit_spec(spec().naming).capacity, spec().capacity);
+    EXPECT_EQ(b::NumberAccess::raw(known.layout.body), 8192U);
+    EXPECT_EQ(b::NumberAccess::raw(g::Snapshot<Space>::latest(*space).descriptor().offset()),
+              8256U);
+    EXPECT_EQ(file.read(Offset::zero(), known.layout.common.count), known.common_bytes);
+}
+TEST_F(MappedDisk, PendingHeadAndReplayAnchorRemainInvisibleUntilJournalHookReturns) {
+    space->prepare_segment(m::SegmentNumber::first());
+    const auto before = space->snapshot();
+    const auto known = root_info();
+    auto file = folder.open(known.name, {f::FileAccess::read_only});
+    std::array<std::uint8_t, 64> prior{};
+    prior[63] = 17;
+    const auto anchor = m::ReplayAnchor::from_bytes(prior, uuid(91), uuid(90));
+    space->stage_replay_anchor(anchor);
+    g::HeapLock::Name name;
+    g::Writer<Space> writer(*space, name, spec().capacity);
+    auto tx = writer.begin();
+    auto object = tx.create<g::testing::ModelWord>();
+    tx.set_root(g::RootSlot::at(2), object.pointer);
+    bool fail = true;
+    const auto hook = [&] {
+        EXPECT_EQ(space->snapshot().head(), before.head());
+        EXPECT_EQ(m::inspect_root(file, known).head(), before.head());
+        auto reopen = Space::open(folder, spec());
+        EXPECT_EQ(g::Snapshot<Space>::latest(reopen).generation(), before.head().generation);
+        if (fail) {
+            throw std::runtime_error("journal durability failure");
+        }
+    };
+    EXPECT_THROW(tx.publish(hook), std::runtime_error);
+    EXPECT_EQ(space->snapshot().head(), before.head());
+    EXPECT_THROW(space->stage_replay_anchor({}), m::DatabaseRefused);
+    fail = false;
+    tx.publish(hook);
+    const auto after = m::inspect_root(file, known);
+    EXPECT_EQ(after.head().sequence, before.head().sequence.next());
+    EXPECT_EQ(after.head().anchor, anchor);
+    EXPECT_EQ(after.head().address, writer.latest().address());
+    auto mapping = f::Mapping::map(file, b::Alignment::bytes(65536), f::MappingAccess::read_only);
+    const auto one =
+        m::detail::decode_head(m::detail::load_head_words(mapping.base() + 512), known.header.file);
+    const auto two = m::detail::decode_head(m::detail::load_head_words(mapping.base() + 4096),
+                                            known.header.file);
+    ASSERT_TRUE(one);
+    ASSERT_TRUE(two);
+    EXPECT_EQ(*one, before.head());
+    EXPECT_EQ(*two, after.head());
+    EXPECT_EQ(file.read(Offset::zero(), known.layout.common.count), known.common_bytes);
+}
+TEST_F(MappedDisk, TornHeadAndLineageSlotsSelectOnlyIntegrityCheckedRecords) {
+    const auto first = space->snapshot();
+    auto next = first.head();
+    next.sequence = next.sequence.next();
+    next.generation = next.generation.next();
+    const auto old_bytes = m::detail::encode_head(first.head(), first.identity().file);
+    const auto new_bytes = m::detail::encode_head(next, first.identity().file);
+    for (std::size_t cut = 0; cut <= new_bytes.size(); ++cut) {
+        auto torn = old_bytes;
+        std::copy_n(new_bytes.begin(), cut, torn.begin());
+        const auto decoded = m::detail::decode_head(torn, first.identity().file);
+        if (decoded) {
+            EXPECT_TRUE(*decoded == first.head() || *decoded == next) << cut;
+        }
+        const auto chosen = m::detail::select_heads(first.head(), decoded);
+        EXPECT_TRUE(chosen == first.head() || chosen == next) << cut;
+    }
+    auto conflict = first.head();
+    conflict.generation = conflict.generation.next();
+    EXPECT_THROW(m::detail::select_heads(first.head(), conflict), m::DatabaseRefused);
+    auto lineage = first.lineage();
+    lineage.revision = lineage.revision.next();
+    const auto old_lineage = m::detail::encode_lineage(first.lineage(), first.identity());
+    const auto new_lineage = m::detail::encode_lineage(lineage, first.identity());
+    for (std::size_t cut = 0; cut <= new_lineage.size(); ++cut) {
+        auto torn = old_lineage;
+        std::copy_n(new_lineage.begin(), cut, torn.begin());
+        const auto decoded = m::detail::decode_lineage(torn, first.identity());
+        if (decoded) {
+            EXPECT_TRUE(*decoded == first.lineage() || *decoded == lineage) << cut;
+        }
+    }
+}
+TEST_F(MappedDisk, IndependentRootInspectorCapturesOnlyCompleteConcurrentHeads) {
+    space->prepare_segment(m::SegmentNumber::first());
+    const auto known = root_info();
+    std::atomic<bool> start{false}, done{false};
+    std::exception_ptr failure;
+    std::thread producer([&] {
+        try {
+            g::HeapLock::Name name;
+            g::Writer<Space> writer(*space, name, spec().capacity);
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (unsigned i = 0; i != 100; ++i) {
+                auto tx = writer.begin();
+                tx.publish();
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        done.store(true, std::memory_order_release);
+    });
+    auto file = folder.open(known.name, {f::FileAccess::read_only});
+    auto last = m::HeadSequence::first();
+    start.store(true, std::memory_order_release);
+    do {
+        try {
+            const auto root = m::inspect_root(file, known);
+            EXPECT_GE(root.head().sequence, last);
+            last = root.head().sequence;
+            EXPECT_EQ(b::NumberAccess::raw(root.head().sequence),
+                      b::NumberAccess::raw(root.head().generation));
+        } catch (...) {
+            producer.join();
+            throw;
+        }
+    } while (!done.load(std::memory_order_acquire));
+    producer.join();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    EXPECT_EQ(b::NumberAccess::raw(m::inspect_root(file, known).head().sequence), 101U);
+}
+TEST_F(MappedDisk, DurableReplacementBindsExactSuccessorBeforeNonthrowingActivation) {
+    const auto original = space->snapshot();
+    auto settings = spec();
+    settings.set = c::WorkingSetId::from_uuid(uuid(3));
+    settings.tier = m::Tier::of(7);
+    settings.initial_availability = m::Availability::rebuilding;
+    settings.incarnation = original.lineage().incarnation.next();
+    settings.predecessor = original.identity();
+    space->mark_rebuilding();
+    auto candidate = Space::create_unit(folder, settings);
+    candidate.record_boot();
+    auto token = candidate.prepare_activation(candidate.snapshot().head());
+    EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::not_durable);
+    candidate.make_candidate_durable(token);
+    EXPECT_EQ(candidate.availability(), m::Availability::rebuilding);
+    EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::missing_predecessor);
+    const auto known = root_info(settings.set);
+    auto file = folder.open(known.name, {f::FileAccess::read_only});
+    const auto prepared = m::inspect_root(file, known);
+    EXPECT_EQ(prepared.unit_spec(settings.naming).tier, settings.tier);
+    EXPECT_EQ(prepared.lineage().phase, m::RootPhase::active);
+    EXPECT_EQ(prepared.availability(), m::Availability::rebuilding);
+    space->mark_replaced_durable(token);
+    const auto old = space->snapshot();
+    ASSERT_TRUE(old.lineage().successor);
+    EXPECT_EQ(old.lineage().successor->identity, prepared.identity());
+    EXPECT_EQ(old.lineage().successor->intent, prepared.head());
+    EXPECT_EQ(old.standing(), m::Standing::replaced);
+    begin_allocation_probe();
+    const auto result = candidate.activate(std::move(token));
+    const auto attempts = end_allocation_probe();
+    EXPECT_EQ(result, Space::Activation::ready);
+    EXPECT_EQ(b::NumberAccess::raw(attempts), 0U);
+    EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::consumed);
+    EXPECT_EQ(m::inspect_root(file, known).availability(), m::Availability::ready);
+    EXPECT_THROW(Space::open(folder, spec()), m::DatabaseRefused);
+    const auto current = Space::open(folder, settings);
+    EXPECT_EQ(g::Snapshot<Space>::latest(current).generation(), g::GenerationNumber::first());
+    // Retired predecessor files are not required for an already-active root.
+    const auto old_known = root_info();
+    folder.remove(old_known.name);
+    EXPECT_NO_THROW(Space::open(folder, settings));
+    auto active = Space::open(folder, settings, m::Access::writer);
+    auto reader = Space::open(folder, settings);
+    active.prepare_segment(m::SegmentNumber::first());
+    const auto intent = active.snapshot().lineage();
+    auto replay = active.begin_current_replay(active.snapshot());
+    EXPECT_THROW(g::Snapshot<Space>::latest(reader), m::DatabaseRefused);
+    {
+        g::HeapLock::Name name;
+        g::Writer<Space> writer(active, name, settings.capacity);
+        auto tx = writer.begin();
+        tx.publish();
+    }
+    auto ready = active.prepare_current_ready(std::move(replay), active.snapshot().head());
+    EXPECT_THROW(g::Snapshot<Space>::latest(reader), m::DatabaseRefused);
+    begin_allocation_probe();
+    const auto caught_up = std::move(ready).publish();
+    const auto replay_attempts = end_allocation_probe();
+    EXPECT_EQ(caught_up, Space::Activation::ready);
+    EXPECT_EQ(b::NumberAccess::raw(replay_attempts), 0U);
+    EXPECT_EQ(active.snapshot().lineage(), intent);
+    EXPECT_NO_THROW(g::Snapshot<Space>::latest(reader));
+}
+TEST_F(MappedDisk, DurablePreparedCandidateCanResumeWithExactPredecessorEvidence) {
+    const auto original = space->snapshot();
+    auto settings = spec();
+    settings.set = c::WorkingSetId::from_uuid(uuid(4));
+    settings.initial_availability = m::Availability::rebuilding;
+    settings.incarnation = original.lineage().incarnation.next();
+    settings.predecessor = original.identity();
+    {
+        auto candidate = Space::create_unit(folder, settings);
+        candidate.record_boot();
+        auto token = candidate.prepare_activation(candidate.snapshot().head());
+        candidate.make_candidate_durable(token);
+        space->mark_replaced_durable(token);
+        // Process stopped before activation. Destruction performs no activation.
+    }
+    const auto proof = root_info();
+    auto resumed = Space::open(folder, settings, m::Access::rebuilding);
+    auto token = resumed.prepare_activation(resumed.snapshot().head());
+    resumed.make_candidate_durable(token);
+    const auto wrong = root_info(settings.set);
+    auto wrong_file = folder.open(wrong.name, {f::FileAccess::read_write});
+    EXPECT_THROW(resumed.confirm_predecessor(token, wrong_file, wrong), m::DatabaseRefused);
+    auto predecessor_file = folder.open(proof.name, {f::FileAccess::read_write});
+    resumed.confirm_predecessor(token, predecessor_file, proof);
+    EXPECT_EQ(resumed.activate(std::move(token)), Space::Activation::ready);
+}
+TEST_F(MappedDisk, CatalogObservedNamesResolveRenamedRootSegmentsAndLaterGrowth) {
+    space->prepare_segment(m::SegmentNumber::first());
+    auto root = root_info();
+    auto segment = segment_info(m::SegmentNumber::first());
+    space.reset();
+    // External renaming is fixture setup; production lookup remains Files/Catalog.
+    std::filesystem::rename(path / root.name.native(), path / "renamed-root.bin");
+    std::filesystem::rename(path / segment.name.native(), path / "renamed-segment.bin");
+    auto reader = Space::open(folder, spec());
+    space.emplace(Space::open(folder, spec(), m::Access::writer));
+    EXPECT_TRUE(reader.view(m::SegmentNumber::first()).is_known());
+    space->prepare_segment(m::SegmentNumber::at(2));
+    const auto later = segment_info(m::SegmentNumber::at(2));
+    std::filesystem::rename(path / later.name.native(), path / "later-growth.bin");
+    EXPECT_TRUE(reader.view(m::SegmentNumber::at(2)).is_known());
+}
+TEST_F(MappedDisk, RootOnlyRecoveryDoesNotReadCorruptMembersOrOfferCurrentData) {
+    space->prepare_segment(m::SegmentNumber::first());
+    const auto root = root_info();
+    const auto segment = segment_info(m::SegmentNumber::first());
+    {
+        auto damaged = folder.open(segment.name, {f::FileAccess::read_write});
+        damaged.write_at(segment.layout.kind.from, b::Bytes{0});
+    }
+    EXPECT_THROW(Space::open(folder, spec(), m::Access::rebuilding), m::DatabaseRefused);
+    auto control = Space::open_control(folder, spec(), root);
+    control.mark_rebuilding();
+    EXPECT_THROW(g::Snapshot<Space>::latest(control), m::DatabaseRefused);
+    EXPECT_THROW(control.view(m::SegmentNumber::first()), m::DatabaseRefused);
+    auto replacement = spec();
+    replacement.set = c::WorkingSetId::from_uuid(uuid(5));
+    replacement.incarnation = spec().incarnation.next();
+    replacement.predecessor = control.root_identity();
+    replacement.initial_availability = m::Availability::rebuilding;
+    auto candidate = Space::create_unit(folder, replacement);
+    candidate.record_boot();
+    auto token = candidate.prepare_activation(candidate.snapshot().head());
+    candidate.make_candidate_durable(token);
+    control.mark_replaced_durable(token);
+    auto retry = Space::open_control(folder, spec(), root);
+    EXPECT_EQ(retry.standing(), m::Standing::replaced);
+    retry.mark_replaced_durable(token);
+    EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::ready);
+}
 TEST(MappedCodec, CanonicalHeaderAndEveryImmutableByte) {
     auto bytes = m::encode_segment_header(m::SegmentNumber::at(0x1234), m::Tier::of(0x5678),
                                           m::SegmentSize::smallest());
