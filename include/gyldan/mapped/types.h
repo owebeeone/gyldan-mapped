@@ -42,6 +42,7 @@ enum class Refusal {
     sequence_exhausted,
     control_only
 };
+
 class DatabaseRefused : public std::runtime_error {
     Refusal reason_;
     std::optional<SegmentNumber> segment_;
@@ -49,24 +50,30 @@ class DatabaseRefused : public std::runtime_error {
   public:
     explicit DatabaseRefused(Refusal reason, std::optional<SegmentNumber> segment = {})
         : std::runtime_error("mapped space refused"), reason_(reason), segment_(segment) {}
+
     Refusal reason() const noexcept {
         return reason_;
     }
+
     std::optional<SegmentNumber> segment() const noexcept {
         return segment_;
     }
 };
+
 struct SealRecord {
     base::ByteOffset used_end;
     base::Checksum32 checksum;
     GenerationNumber generation;
     friend bool operator==(const SealRecord &, const SealRecord &) = default;
 };
+
 template <class Domain>
 class RootOrdinal : public base::TypedNumber<RootOrdinal<Domain>, std::uint64_t> {
     friend struct base::NumberAccess;
+
     explicit constexpr RootOrdinal(std::uint64_t value)
         : base::TypedNumber<RootOrdinal<Domain>, std::uint64_t>(value) {}
+
     static constexpr RootOrdinal from_representation(std::uint64_t value) {
         if (value == 0) {
             throw DatabaseRefused(Refusal::damaged);
@@ -78,6 +85,7 @@ class RootOrdinal : public base::TypedNumber<RootOrdinal<Domain>, std::uint64_t>
     static constexpr RootOrdinal first() noexcept {
         return RootOrdinal(1);
     }
+
     RootOrdinal next() const {
         if (this->raw() == std::numeric_limits<std::uint64_t>::max()) {
             throw DatabaseRefused(Refusal::sequence_exhausted);
@@ -88,6 +96,7 @@ class RootOrdinal : public base::TypedNumber<RootOrdinal<Domain>, std::uint64_t>
 using HeadSequence = RootOrdinal<struct HeadSequenceDomain>;
 using Incarnation = RootOrdinal<struct IncarnationDomain>;
 using RootRevision = RootOrdinal<struct RootRevisionDomain>;
+
 struct RootIdentity {
     catalog::DatabaseId database;
     catalog::UnitId unit;
@@ -95,10 +104,12 @@ struct RootIdentity {
     catalog::FileId file;
     friend bool operator==(const RootIdentity &, const RootIdentity &) = default;
 };
+
 class ReplayAnchor {
     std::array<std::uint8_t, 64> before_{};
     base::Uuid own_;
     std::optional<base::Uuid> previous_;
+
     ReplayAnchor(std::array<std::uint8_t, 64> before, base::Uuid own,
                  std::optional<base::Uuid> previous)
         : before_(before), own_(own), previous_(previous) {}
@@ -113,17 +124,22 @@ class ReplayAnchor {
         std::copy(before.begin(), before.end(), bytes.begin());
         return {bytes, own, previous};
     }
+
     const auto &before() const noexcept {
         return before_;
     }
+
     base::Uuid own() const noexcept {
         return own_;
     }
+
     std::optional<base::Uuid> previous() const noexcept {
         return previous_;
     }
+
     friend bool operator==(const ReplayAnchor &, const ReplayAnchor &) = default;
 };
+
 struct RootHead {
     HeadSequence sequence;
     generations::PublicationAddress address;
@@ -132,12 +148,14 @@ struct RootHead {
     friend bool operator==(const RootHead &, const RootHead &) = default;
 };
 enum class RootPhase { prepared, active, replaced };
+
 struct SuccessorEvidence {
     RootIdentity identity;
     Incarnation incarnation;
     RootHead intent;
     friend bool operator==(const SuccessorEvidence &, const SuccessorEvidence &) = default;
 };
+
 struct RootLineage {
     RootRevision revision = RootRevision::first();
     Incarnation incarnation = Incarnation::first();
@@ -149,6 +167,7 @@ struct RootLineage {
 };
 using PhysicalRecoveryRevision = RootOrdinal<struct PhysicalRecoveryRevisionDomain>;
 enum class PhysicalRecoveryPhase { retiring, ready };
+
 struct PhysicalRecoveryRecord {
     PhysicalRecoveryRevision revision;
     PhysicalRecoveryPhase phase;
@@ -156,9 +175,11 @@ struct PhysicalRecoveryRecord {
     catalog::FileId source_certificate;
     generations::Checkpoint checkpoint;
     RootHead head;
-    friend bool operator==(const PhysicalRecoveryRecord&, const PhysicalRecoveryRecord&) = default;
+    friend bool operator==(const PhysicalRecoveryRecord &,
+                           const PhysicalRecoveryRecord &) = default;
 };
 struct UnitSpec;
+
 class RootSnapshot {
     catalog::CommonHeader common_;
     RootLineage lineage_;
@@ -177,43 +198,56 @@ class RootSnapshot {
         : common_(std::move(common)), lineage_(std::move(lineage)), head_(std::move(head)),
           availability_(availability), standing_(standing), boot_(boot), tier_(tier),
           capacity_(capacity), physical_recovery_(std::move(physical_recovery)) {}
+
     RootIdentity identity() const {
         return {common_.database, common_.unit, *common_.coordinates.working_set(), common_.file};
     }
+
     const catalog::CommonHeader &common() const noexcept {
         return common_;
     }
+
     const RootLineage &lineage() const noexcept {
         return lineage_;
     }
+
     const RootHead &head() const noexcept {
         return head_;
     }
-    const std::optional<PhysicalRecoveryRecord>& physical_recovery() const noexcept {
+
+    const std::optional<PhysicalRecoveryRecord> &physical_recovery() const noexcept {
         return physical_recovery_;
     }
+
     Availability availability() const noexcept {
         return availability_;
     }
+
     Standing standing() const noexcept {
         return standing_;
     }
+
     Tier tier() const noexcept {
         return tier_;
     }
+
     SegmentSize capacity() const noexcept {
         return capacity_;
     }
+
     files::BootIdentity recorded_boot() const noexcept {
         return boot_;
     }
+
     Trust boot_trust(const files::BootIdentity &current) const noexcept {
         return standing_ == Standing::current && !boot_.is_none() && boot_ == current
                    ? Trust::trusted
                    : Trust::not_trusted;
     }
+
     UnitSpec unit_spec(const catalog::NamingContext &naming) const;
 };
+
 struct UnitSpec {
     catalog::NamingContext naming;
     catalog::WorkingSetId set;
@@ -223,6 +257,7 @@ struct UnitSpec {
     Incarnation incarnation = Incarnation::first();
     std::optional<RootIdentity> predecessor{};
 };
+
 inline UnitSpec RootSnapshot::unit_spec(const catalog::NamingContext &naming) const {
     if (naming.handle.database != common_.database || naming.handle.unit != common_.unit ||
         naming.handle.parents != common_.parents) {
@@ -237,16 +272,19 @@ inline UnitSpec RootSnapshot::unit_spec(const catalog::NamingContext &naming) co
             lineage_.predecessor};
 }
 enum class SealProgress { idle, completed, protection_failed };
+
 struct SealResult {
     SealProgress progress;
     std::optional<SegmentNumber> segment;
     std::exception_ptr protection_error;
     std::optional<SealRecord> durable_seal{};
 };
+
 namespace detail {
 template <class N> constexpr auto raw(N n) noexcept {
     return base::NumberAccess::raw(n);
 }
+
 inline constexpr std::uint64_t first_object = 4096;
 inline constexpr std::uint64_t slice_bytes = std::uint64_t{1} << 22;
 inline constexpr std::uint64_t address_end = std::uint64_t{1} << 48;

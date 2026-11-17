@@ -8,6 +8,7 @@ namespace gyldan::mapped::detail {
 template <std::size_t N> using RootBytes = std::array<std::uint8_t, N>;
 inline constexpr std::uint64_t head_magic = 0x67796c6865616432ULL;
 inline constexpr std::uint64_t lineage_magic = 0x67796c726f6f7432ULL;
+
 inline void root_put(std::span<std::uint8_t> bytes, std::size_t at, std::uint64_t value,
                      std::size_t width = 8) noexcept {
     for (std::size_t i = width; i != 0; --i) {
@@ -15,6 +16,7 @@ inline void root_put(std::span<std::uint8_t> bytes, std::size_t at, std::uint64_
         value >>= 8;
     }
 }
+
 inline std::uint64_t root_get(base::ByteView bytes, std::size_t at,
                               std::size_t width = 8) noexcept {
     std::uint64_t value = 0;
@@ -23,6 +25,7 @@ inline std::uint64_t root_get(base::ByteView bytes, std::size_t at,
     }
     return value;
 }
+
 inline bool root_zero(base::ByteView bytes, std::size_t first, std::size_t last) noexcept {
     for (auto i = first; i < last; ++i) {
         if (bytes[i] != 0) {
@@ -31,21 +34,25 @@ inline bool root_zero(base::ByteView bytes, std::size_t first, std::size_t last)
     }
     return true;
 }
+
 inline void root_uuid(std::span<std::uint8_t> bytes, std::size_t at, base::Uuid id) noexcept {
     std::copy(id.bytes().begin(), id.bytes().end(),
               bytes.begin() + static_cast<std::ptrdiff_t>(at));
 }
+
 inline base::Uuid root_uuid_at(base::ByteView bytes, std::size_t at) noexcept {
     base::Uuid::Bytes id{};
     std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(at), 16, id.begin());
     return base::Uuid::from_bytes(id);
 }
+
 inline RootIdentity root_identity(const catalog::CommonHeader &common) {
     if (common.role != catalog::FileRole::unit_root || !common.coordinates.working_set()) {
         throw DatabaseRefused(Refusal::damaged);
     }
     return {common.database, common.unit, *common.coordinates.working_set(), common.file};
 }
+
 inline void identity_into(std::span<std::uint8_t> bytes, std::size_t at,
                           const RootIdentity &id) noexcept {
     root_uuid(bytes, at, id.database.uuid());
@@ -53,6 +60,7 @@ inline void identity_into(std::span<std::uint8_t> bytes, std::size_t at,
     root_uuid(bytes, at + 32, id.set.uuid());
     root_uuid(bytes, at + 48, id.file.uuid());
 }
+
 inline RootIdentity identity_at(base::ByteView bytes, std::size_t at) {
     auto db = root_uuid_at(bytes, at), unit = root_uuid_at(bytes, at + 16),
          set = root_uuid_at(bytes, at + 32), file = root_uuid_at(bytes, at + 48);
@@ -62,6 +70,7 @@ inline RootIdentity identity_at(base::ByteView bytes, std::size_t at) {
     return {catalog::DatabaseId::from_uuid(db), catalog::UnitId::from_uuid(unit),
             catalog::WorkingSetId::from_uuid(set), catalog::FileId::from_uuid(file)};
 }
+
 inline RootBytes<head_bytes> encode_head(const RootHead &head, catalog::FileId owner) noexcept {
     RootBytes<head_bytes> bytes{};
     root_put(bytes, 0, raw(head.sequence));
@@ -80,6 +89,7 @@ inline RootBytes<head_bytes> encode_head(const RootHead &head, catalog::FileId o
     root_put(bytes, 248, raw(base::Crc32c::of(base::ByteView(bytes).first(248))), 4);
     return bytes;
 }
+
 inline std::optional<RootHead> decode_head(base::ByteView bytes, catalog::FileId owner) {
     if (bytes.size() != head_bytes || root_get(bytes, 0) == 0 ||
         root_get(bytes, 248, 4) != raw(base::Crc32c::of(bytes.first(248)))) {
@@ -108,6 +118,7 @@ inline std::optional<RootHead> decode_head(base::ByteView bytes, catalog::FileId
     return RootHead{base::NumberAccess::make<HeadSequence>(root_get(bytes, 0)), descriptor,
                     base::NumberAccess::make<GenerationNumber>(root_get(bytes, 16)), anchor};
 }
+
 inline RootHead select_heads(const std::optional<RootHead> &first,
                              const std::optional<RootHead> &second) {
     if (!first && !second) {
@@ -118,6 +129,7 @@ inline RootHead select_heads(const std::optional<RootHead> &first,
     }
     return !first ? *second : (!second || first->sequence >= second->sequence ? *first : *second);
 }
+
 inline RootBytes<lineage_bytes> encode_lineage(const RootLineage &lineage,
                                                const RootIdentity &owner) noexcept {
     RootBytes<lineage_bytes> bytes{};
@@ -145,6 +157,7 @@ inline RootBytes<lineage_bytes> encode_lineage(const RootLineage &lineage,
     root_put(bytes, 760, raw(base::Crc32c::of(base::ByteView(bytes).first(760))), 4);
     return bytes;
 }
+
 inline std::optional<RootLineage> decode_lineage(base::ByteView bytes, const RootIdentity &owner) {
     if (bytes.size() != lineage_bytes || root_get(bytes, 0) == 0 ||
         root_get(bytes, 760, 4) != raw(base::Crc32c::of(bytes.first(760)))) {
@@ -199,6 +212,7 @@ inline std::optional<RootLineage> decode_lineage(base::ByteView bytes, const Roo
     }
     return lineage;
 }
+
 inline RootLineage select_lineage(const std::optional<RootLineage> &first,
                                   const std::optional<RootLineage> &second) {
     if (!first && !second) {
@@ -209,6 +223,7 @@ inline RootLineage select_lineage(const std::optional<RootLineage> &first,
     }
     return !first ? *second : (!second || first->revision >= second->revision ? *first : *second);
 }
+
 inline RootBytes<head_bytes> load_head_words(const std::byte *source) noexcept {
     RootBytes<head_bytes> bytes{};
     auto *words = reinterpret_cast<std::uint64_t *>(const_cast<std::byte *>(source));
@@ -227,6 +242,7 @@ inline RootBytes<head_bytes> load_head_words(const std::byte *source) noexcept {
     }
     return bytes;
 }
+
 inline void store_head_words(std::byte *target, const RootBytes<head_bytes> &bytes) noexcept {
     auto *words = reinterpret_cast<std::uint64_t *>(target);
     std::atomic_ref<std::uint64_t>(words[0]).store(0, std::memory_order_release);
@@ -240,6 +256,7 @@ inline void store_head_words(std::byte *target, const RootBytes<head_bytes> &byt
     std::memcpy(&guard, bytes.data(), 8);
     std::atomic_ref<std::uint64_t>(words[0]).store(guard, std::memory_order_release);
 }
+
 inline RootHead load_live_head(std::byte *base, catalog::FileId owner, std::size_t epoch_offset) {
     auto epoch =
         std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t *>(base + epoch_offset));
@@ -255,9 +272,11 @@ inline RootHead load_live_head(std::byte *base, catalog::FileId owner, std::size
         }
     }
 }
+
 inline constexpr std::size_t head_index(HeadSequence sequence) noexcept {
     return static_cast<std::size_t>((raw(sequence) - 1) & 1);
 }
+
 inline constexpr std::size_t lineage_index(RootRevision revision) noexcept {
     return static_cast<std::size_t>((raw(revision) - 1) & 1);
 }

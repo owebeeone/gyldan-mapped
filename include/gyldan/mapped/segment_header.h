@@ -13,23 +13,28 @@ inline std::uint64_t get(base::ByteView bytes, std::size_t at, std::size_t width
     }
     return result;
 }
+
 inline void put(base::Bytes &bytes, std::size_t at, std::uint64_t value, std::size_t width = 8) {
     for (std::size_t i = width; i != 0; --i) {
         bytes.at(at + i - 1) = static_cast<std::uint8_t>(value & 255);
         value >>= 8;
     }
 }
+
 inline bool checksum_good(base::ByteView bytes, std::size_t payload) {
     return raw(base::Crc32c::of(bytes.first(payload))) == get(bytes, payload, 4);
 }
+
 inline void checksum(base::Bytes &bytes, std::size_t payload) {
     put(bytes, payload, raw(base::Crc32c::of(base::ByteView(bytes).first(payload))), 4);
 }
+
 inline constexpr std::uint64_t segment_magic = 0x67796c7365673031ULL;
 inline constexpr std::uint64_t segment_magic_v2 = 0x67796c7365673032ULL;
 inline constexpr std::uint64_t root_magic = 0x67796c726f6f7432ULL;
 inline constexpr std::uint64_t seal_magic = 0x67796c7365616c31ULL;
 } // namespace detail
+
 struct SegmentHeader {
     SegmentNumber number;
     Tier tier;
@@ -37,6 +42,7 @@ struct SegmentHeader {
     std::optional<SealRecord> seal;
     bool restart_capable = false;
 };
+
 inline base::Bytes encode_seal(const SealRecord &seal) {
     if (detail::raw(seal.used_end) < detail::first_object ||
         detail::raw(seal.used_end) > detail::address_end) {
@@ -50,6 +56,7 @@ inline base::Bytes encode_seal(const SealRecord &seal) {
     detail::checksum(bytes, 40);
     return bytes;
 }
+
 inline std::optional<SealRecord> read_seal(base::ByteView bytes, SegmentSize capacity) {
     if (bytes.size() != detail::seal_bytes || !detail::checksum_good(bytes, 40)) {
         return {};
@@ -69,6 +76,7 @@ inline std::optional<SealRecord> read_seal(base::ByteView bytes, SegmentSize cap
                           static_cast<std::uint32_t>(detail::get(bytes, 16, 4))),
                       base::NumberAccess::make<GenerationNumber>(generation)};
 }
+
 inline base::Bytes encode_segment_header(SegmentNumber number, Tier tier, SegmentSize capacity) {
     base::Bytes bytes(detail::segment_header_bytes, 0);
     detail::put(bytes, 0, detail::segment_magic);
@@ -78,6 +86,7 @@ inline base::Bytes encode_segment_header(SegmentNumber number, Tier tier, Segmen
     detail::checksum(bytes, 24);
     return bytes;
 }
+
 inline base::Bytes encode_segment_header_v2(SegmentNumber number, Tier tier, SegmentSize capacity) {
     auto bytes = encode_segment_header(number, tier, capacity);
     bytes.resize(segment_v2_header_bytes, 0);
@@ -85,11 +94,13 @@ inline base::Bytes encode_segment_header_v2(SegmentNumber number, Tier tier, Seg
     detail::checksum(bytes, 24);
     return bytes;
 }
+
 inline SegmentHeader read_segment_header(base::ByteView bytes) {
     const auto current = bytes.size() == segment_v2_header_bytes;
     if ((!current && bytes.size() != detail::segment_header_bytes) ||
-        detail::get(bytes, 0) != (current ? detail::segment_magic_v2 : detail::segment_magic) || !detail::checksum_good(bytes, 24) ||
-        detail::get(bytes, 20, 4) != 0 || detail::get(bytes, 28, 4) != 0) {
+        detail::get(bytes, 0) != (current ? detail::segment_magic_v2 : detail::segment_magic) ||
+        !detail::checksum_good(bytes, 24) || detail::get(bytes, 20, 4) != 0 ||
+        detail::get(bytes, 28, 4) != 0) {
         throw DatabaseRefused(Refusal::damaged);
     }
     const auto size = base::ByteCount::bytes(detail::get(bytes, 8));
@@ -101,6 +112,7 @@ inline SegmentHeader read_segment_header(base::ByteView bytes) {
             Tier::of(static_cast<std::uint16_t>(detail::get(bytes, 18, 2))), capacity,
             read_seal(bytes.subspan(detail::seal_offset, detail::seal_bytes), capacity), current};
 }
+
 inline base::Bytes encode_root_header(Tier tier, SegmentSize capacity, std::size_t common = 120) {
     base::Bytes bytes(detail::root_header_bytes, 0);
     detail::put(bytes, 0, detail::root_magic);
@@ -111,6 +123,7 @@ inline base::Bytes encode_root_header(Tier tier, SegmentSize capacity, std::size
     detail::put(bytes, detail::ready_offset, 1);
     return bytes;
 }
+
 inline void validate_root_header(base::ByteView bytes, Tier tier, SegmentSize capacity) {
     if (bytes.size() < detail::root_header_bytes || detail::get(bytes, 0) != detail::root_magic ||
         !detail::checksum_good(bytes, 24) || detail::get(bytes, 8) != detail::raw(capacity) ||
@@ -120,6 +133,7 @@ inline void validate_root_header(base::ByteView bytes, Tier tier, SegmentSize ca
         throw DatabaseRefused(Refusal::damaged);
     }
 }
+
 inline RootSnapshot read_root_kind(const catalog::CommonHeader &common, base::ByteView bytes) {
     const auto owner = detail::root_identity(common);
     if (bytes.size() < detail::root_header_bytes) {
@@ -147,9 +161,9 @@ inline RootSnapshot read_root_kind(const catalog::CommonHeader &common, base::By
     const auto physical_first = at(physical_recovery_offsets[0], physical_recovery_bytes);
     const auto physical_second = at(physical_recovery_offsets[1], physical_recovery_bytes);
     auto physical = select_physical_recovery(decode_physical_recovery(physical_first, owner.file),
-        decode_physical_recovery(physical_second, owner.file));
-    if (!physical && (!detail::root_zero(physical_first, 0, physical_first.size())
-        || !detail::root_zero(physical_second, 0, physical_second.size()))) {
+                                             decode_physical_recovery(physical_second, owner.file));
+    if (!physical && (!detail::root_zero(physical_first, 0, physical_first.size()) ||
+                      !detail::root_zero(physical_second, 0, physical_second.size()))) {
         throw DatabaseRefused(Refusal::damaged);
     }
     const auto ready = detail::get(bytes, detail::ready_offset),
@@ -171,12 +185,13 @@ inline RootSnapshot read_root_kind(const catalog::CommonHeader &common, base::By
             std::move(head),
             ready && !retiring ? Availability::ready : Availability::rebuilding,
             retiring || replaced || lineage.phase == RootPhase::replaced ? Standing::replaced
-                                                             : Standing::current,
+                                                                         : Standing::current,
             boot,
             tier,
             capacity,
             std::move(physical)};
 }
+
 inline catalog::KindReaders kind_readers() {
     catalog::KindReaders readers;
     const auto add = [&](catalog::FileKind kind, std::size_t size, catalog::FileRole role,
@@ -203,18 +218,26 @@ inline catalog::KindReaders kind_readers() {
                         {}};
             }
         });
-    readers.add({catalog::FileKind::segment(), catalog::MajorVersion::of(2),
-                 base::ByteCount::bytes(segment_v2_header_bytes), base::ByteCount::bytes(segment_v2_header_bytes),
+    readers.add({catalog::FileKind::segment(),
+                 catalog::MajorVersion::of(2),
+                 base::ByteCount::bytes(segment_v2_header_bytes),
+                 base::ByteCount::bytes(segment_v2_header_bytes),
                  {catalog::FileRole::unit_segment}},
-        [](const auto&, base::ByteView bytes) -> catalog::KindMetadata {
-            try {
-                const auto header = read_segment_header(bytes);
-                return {catalog::KindCheck::good, {}, header.seal ? catalog::Lifetime::closed : catalog::Lifetime::written,
-                    header.seal ? std::optional(header.seal->checksum) : std::nullopt};
-            } catch (const DatabaseRefused&) {
-                return {catalog::KindCheck::damaged, catalog::KindProblem{catalog::KindIssue::invalid_value, {}, {}}, {}, {}};
-            }
-        });
+                [](const auto &, base::ByteView bytes) -> catalog::KindMetadata {
+                    try {
+                        const auto header = read_segment_header(bytes);
+                        return {catalog::KindCheck::good,
+                                {},
+                                header.seal ? catalog::Lifetime::closed
+                                            : catalog::Lifetime::written,
+                                header.seal ? std::optional(header.seal->checksum) : std::nullopt};
+                    } catch (const DatabaseRefused &) {
+                        return {catalog::KindCheck::damaged,
+                                catalog::KindProblem{catalog::KindIssue::invalid_value, {}, {}},
+                                {},
+                                {}};
+                    }
+                });
     readers.add({catalog::FileKind::root(),
                  catalog::MajorVersion::of(2),
                  base::ByteCount::bytes(detail::root_first_object - detail::root_common_limit),
@@ -233,6 +256,7 @@ inline catalog::KindReaders kind_readers() {
                 });
     return readers;
 }
+
 template <class Mapping = files::Mapping, files::File File>
 RootSnapshot inspect_root(File &file, const catalog::KnownFile &observed) {
     if (file.physical() != observed.physical) {

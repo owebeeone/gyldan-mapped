@@ -10,11 +10,13 @@ namespace b = gyldan::base;
 namespace c = gyldan::catalog;
 namespace f = gyldan::files;
 using Space = m::SegmentFiles<>;
+
 static b::Uuid uuid(std::uint64_t value) {
     b::Uuid::Bytes bytes{};
     bytes[15] = static_cast<std::uint8_t>(value);
     return b::Uuid::from_bytes(bytes);
 }
+
 static m::UnitSpec spec() {
     return {{c::DatabaseStem::from_text("mapped"),
              {c::DatabaseId::from_uuid(uuid(1)), c::UnitId::from_uuid(uuid(1)), {}}},
@@ -22,19 +24,25 @@ static m::UnitSpec spec() {
             m::Tier::of(1),
             m::SegmentSize::smallest()};
 }
+
 struct Word {
     b::Fixed<b::WireU64> value{};
     inline static unsigned constructions = 0;
+
     Word() {
         ++constructions;
     }
+
     Word(const Word &) = delete;
     Word(Word &&) = delete;
 };
+
 static_assert(b::StoreObject<Word>);
+
 static f::FileName marker(std::string_view name) {
     return f::FileName::from_native(std::string(name));
 }
+
 static bool exists(f::DiskFolders::folder &folder, std::string_view name) {
     try {
         auto file = folder.open(marker(name), {f::FileAccess::read_only});
@@ -43,9 +51,11 @@ static bool exists(f::DiskFolders::folder &folder, std::string_view name) {
         return false;
     }
 }
+
 static void signal(f::DiskFolders::folder &folder, std::string_view name) {
     folder.create(marker(name), [](auto &file) { file.append(b::Bytes{1}); });
 }
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         return 2;

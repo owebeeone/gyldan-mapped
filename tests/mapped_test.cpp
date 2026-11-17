@@ -14,6 +14,7 @@ namespace f = gyldan::files;
 using Space = m::SegmentFiles<>;
 using Count = b::ByteCount;
 using Offset = b::ByteOffset;
+
 static b::Uuid uuid(std::uint64_t value) {
     b::Uuid::Bytes bytes{};
     for (std::size_t i = 0; i < 8; ++i) {
@@ -22,6 +23,7 @@ static b::Uuid uuid(std::uint64_t value) {
     }
     return b::Uuid::from_bytes(bytes);
 }
+
 static m::UnitSpec spec() {
     return {{c::DatabaseStem::from_text("mapped"),
              {c::DatabaseId::from_uuid(uuid(1)), c::UnitId::from_uuid(uuid(1)), {}}},
@@ -29,6 +31,7 @@ static m::UnitSpec spec() {
             m::Tier::of(1),
             m::SegmentSize::smallest()};
 }
+
 class MappedDisk : public ::testing::Test {
   protected:
     std::filesystem::path path =
@@ -39,10 +42,12 @@ class MappedDisk : public ::testing::Test {
         return folders.open(f::FolderPath::from_native(path));
     }();
     std::optional<Space> space;
+
     void SetUp() override {
         space.emplace(Space::create_unit(folder, spec()));
         space->record_boot();
     }
+
     void TearDown() override {
         space.reset();
         for (const auto &name : folder.entries()) {
@@ -50,6 +55,7 @@ class MappedDisk : public ::testing::Test {
         }
         std::filesystem::remove_all(path);
     }
+
     c::KnownFile segment_info(m::SegmentNumber number) {
         c::Catalog<c::CatalogTraits<f::DiskFolders::folder>> catalog(folder, m::kind_readers());
         auto inventory = catalog.scan();
@@ -64,6 +70,7 @@ class MappedDisk : public ::testing::Test {
         }
         throw std::logic_error("missing test segment");
     }
+
     c::KnownFile root_info(c::WorkingSetId set = spec().set) {
         c::Catalog<c::CatalogTraits<f::DiskFolders::folder>> catalog(folder, m::kind_readers());
         auto inventory = catalog.scan();
@@ -78,6 +85,7 @@ class MappedDisk : public ::testing::Test {
         throw std::logic_error("missing test root");
     }
 };
+
 TEST_F(MappedDisk, TypedRootInspectionPreservesCommonHeaderAndAllocatorSettings) {
     const auto known = root_info();
     auto file = folder.open(known.name, {f::FileAccess::read_only});
@@ -95,6 +103,7 @@ TEST_F(MappedDisk, TypedRootInspectionPreservesCommonHeaderAndAllocatorSettings)
               8256U);
     EXPECT_EQ(file.read(Offset::zero(), known.layout.common.count), known.common_bytes);
 }
+
 TEST_F(MappedDisk, PendingHeadAndReplayAnchorRemainInvisibleUntilJournalHookReturns) {
     space->prepare_segment(m::SegmentNumber::first());
     const auto before = space->snapshot();
@@ -139,6 +148,7 @@ TEST_F(MappedDisk, PendingHeadAndReplayAnchorRemainInvisibleUntilJournalHookRetu
     EXPECT_EQ(*two, after.head());
     EXPECT_EQ(file.read(Offset::zero(), known.layout.common.count), known.common_bytes);
 }
+
 TEST_F(MappedDisk, TornHeadAndLineageSlotsSelectOnlyIntegrityCheckedRecords) {
     const auto first = space->snapshot();
     auto next = first.head();
@@ -172,6 +182,7 @@ TEST_F(MappedDisk, TornHeadAndLineageSlotsSelectOnlyIntegrityCheckedRecords) {
         }
     }
 }
+
 TEST_F(MappedDisk, IndependentRootInspectorCapturesOnlyCompleteConcurrentHeads) {
     space->prepare_segment(m::SegmentNumber::first());
     const auto known = root_info();
@@ -214,6 +225,7 @@ TEST_F(MappedDisk, IndependentRootInspectorCapturesOnlyCompleteConcurrentHeads) 
     }
     EXPECT_EQ(b::NumberAccess::raw(m::inspect_root(file, known).head().sequence), 101U);
 }
+
 TEST_F(MappedDisk, DurableReplacementBindsExactSuccessorBeforeNonthrowingActivation) {
     const auto original = space->snapshot();
     auto settings = spec();
@@ -278,6 +290,7 @@ TEST_F(MappedDisk, DurableReplacementBindsExactSuccessorBeforeNonthrowingActivat
     EXPECT_EQ(active.snapshot().lineage(), intent);
     EXPECT_NO_THROW(g::Snapshot<Space>::latest(reader));
 }
+
 TEST_F(MappedDisk, DurablePreparedCandidateCanResumeWithExactPredecessorEvidence) {
     const auto original = space->snapshot();
     auto settings = spec();
@@ -304,6 +317,7 @@ TEST_F(MappedDisk, DurablePreparedCandidateCanResumeWithExactPredecessorEvidence
     resumed.confirm_predecessor(token, predecessor_file, proof);
     EXPECT_EQ(resumed.activate(std::move(token)), Space::Activation::ready);
 }
+
 TEST_F(MappedDisk, ReopenedCandidateDurabilityUsesVerifiedSealInsteadOfFlushingReadOnlyFile) {
     auto settings = spec();
     settings.naming.handle.unit = c::UnitId::from_uuid(uuid(6));
@@ -328,6 +342,7 @@ TEST_F(MappedDisk, ReopenedCandidateDurabilityUsesVerifiedSealInsteadOfFlushingR
     ASSERT_TRUE(token.durable());
     EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::ready);
 }
+
 TEST_F(MappedDisk, CatalogObservedNamesResolveRenamedRootSegmentsAndLaterGrowth) {
     space->prepare_segment(m::SegmentNumber::first());
     auto root = root_info();
@@ -344,6 +359,7 @@ TEST_F(MappedDisk, CatalogObservedNamesResolveRenamedRootSegmentsAndLaterGrowth)
     std::filesystem::rename(path / later.name.native(), path / "later-growth.bin");
     EXPECT_TRUE(reader.view(m::SegmentNumber::at(2)).is_known());
 }
+
 TEST_F(MappedDisk, RootOnlyRecoveryDoesNotReadCorruptMembersOrOfferCurrentData) {
     space->prepare_segment(m::SegmentNumber::first());
     const auto root = root_info();
@@ -372,6 +388,7 @@ TEST_F(MappedDisk, RootOnlyRecoveryDoesNotReadCorruptMembersOrOfferCurrentData) 
     retry.mark_replaced_durable(token);
     EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::ready);
 }
+
 TEST(MappedCodec, CanonicalHeaderAndEveryImmutableByte) {
     auto bytes = m::encode_segment_header(m::SegmentNumber::at(0x1234), m::Tier::of(0x5678),
                                           m::SegmentSize::smallest());
@@ -388,6 +405,7 @@ TEST(MappedCodec, CanonicalHeaderAndEveryImmutableByte) {
         EXPECT_THROW(m::read_segment_header(changed), m::DatabaseRefused) << at;
     }
 }
+
 TEST(MappedCodec, TornSealNeverClaimsDurability) {
     m::SealRecord seal{Offset::at(5000), b::Crc32c::of({}), g::GenerationNumber::first()};
     auto bytes = m::encode_seal(seal);
@@ -398,35 +416,44 @@ TEST(MappedCodec, TornSealNeverClaimsDurability) {
         EXPECT_FALSE(m::read_seal(changed, m::SegmentSize::smallest())) << at;
     }
 }
+
 struct BufferedSegmentImage {
     std::vector<std::string> calls;
     unsigned fail = 0;
+
     void step(std::string name) {
         calls.push_back(std::move(name));
         if (calls.size() == fail) {
             throw std::runtime_error("injected barrier failure");
         }
     }
+
     void make_read_only() {
         step("protect mapping");
     }
+
     b::Checksum32 checksum(Offset, Count) {
         step("checksum");
         return b::Crc32c::of({});
     }
+
     void make_durable(Offset, Count) {
         step("body durable");
     }
+
     void write_seal(Offset, b::ByteView) {
         step("seal write");
     }
+
     void sync_seal() {
         step("seal sync");
     }
+
     void protect_file() {
         step("protect file");
     }
 };
+
 TEST(MappedProtocol, OrderedBarriersAndGuardFailure) {
     for (unsigned fail = 0; fail <= 6; ++fail) {
         BufferedSegmentImage image;
@@ -448,39 +475,48 @@ TEST(MappedProtocol, OrderedBarriersAndGuardFailure) {
         }
     }
 }
+
 TEST(MappedProtocol, EveryTornSealPrefixRequiresDurableBody) {
     struct CrashImage {
         b::Bytes body{'1', '2', '3', '4', '5', '6', '7', '8', '9'};
         b::Bytes durable_body = b::Bytes(9, 0);
         b::Bytes header = b::Bytes(48, 0);
         unsigned fail = 0, step = 0;
+
         void barrier() {
             if (++step == fail) {
                 throw std::runtime_error("power cut");
             }
         }
+
         void make_read_only() {
             barrier();
         }
+
         b::Checksum32 checksum(Offset, Count) {
             barrier();
             return b::Crc32c::of(body);
         }
+
         void make_durable(Offset, Count) {
             barrier();
             durable_body = body;
         }
+
         void write_seal(Offset, b::ByteView bytes) {
             header.assign(bytes.begin(), bytes.end());
             barrier();
         }
+
         void sync_seal() {
             barrier();
         }
+
         void protect_file() {
             barrier();
         }
     };
+
     for (unsigned fail = 0; fail <= 6; ++fail) {
         CrashImage image;
         image.fail = fail;
@@ -501,6 +537,7 @@ TEST(MappedProtocol, EveryTornSealPrefixRequiresDurableBody) {
         }
     }
 }
+
 TEST_F(MappedDisk, CreateReopenAndSeparateMappings) {
     space->prepare_through(m::SegmentNumber::at(2));
     auto reader = Space::open(folder, spec());
@@ -510,6 +547,7 @@ TEST_F(MappedDisk, CreateReopenAndSeparateMappings) {
     EXPECT_NE(first.base(), second.base());
     EXPECT_EQ(reader.trust(), m::Trust::trusted);
 }
+
 TEST_F(MappedDisk, BootstrapAndPublishedHistorySurviveReopen) {
     space->prepare_through(m::SegmentNumber::at(3));
     g::HeapLock::Name name;
@@ -525,6 +563,7 @@ TEST_F(MappedDisk, BootstrapAndPublishedHistorySurviveReopen) {
     EXPECT_EQ(after.root<g::testing::ModelWord>(g::RootSlot::at(0))->value.value(), 71U);
     EXPECT_EQ(after.generation(), before.generation().next());
 }
+
 TEST_F(MappedDisk, LaterAttachmentKeepsCapturedSnapshot) {
     auto reader = Space::open(folder, spec());
     auto snapshot = g::Snapshot<Space>::latest(reader);
@@ -533,6 +572,7 @@ TEST_F(MappedDisk, LaterAttachmentKeepsCapturedSnapshot) {
     EXPECT_TRUE(reader.view(m::SegmentNumber::first()).is_known());
     EXPECT_EQ(snapshot.generation(), g::GenerationNumber::first());
 }
+
 TEST_F(MappedDisk, AbortReusesFullLengthFiles) {
     space->prepare_through(m::SegmentNumber::at(3));
     g::HeapLock::Name name;
@@ -550,6 +590,7 @@ TEST_F(MappedDisk, AbortReusesFullLengthFiles) {
     }
     EXPECT_EQ(space->seal_next().progress, m::SealProgress::idle);
 }
+
 TEST_F(MappedDisk, PublicationFreezesExactExtentAndWorkerSeals) {
     space->prepare_through(m::SegmentNumber::at(3));
     g::HeapLock::Name name;
@@ -564,6 +605,7 @@ TEST_F(MappedDisk, PublicationFreezesExactExtentAndWorkerSeals) {
     auto reader = Space::open(folder, spec());
     EXPECT_EQ(reader.view(m::SegmentNumber::first()).end(), frozen);
 }
+
 TEST_F(MappedDisk, ReadinessAndReplacementDoNotRebindRetainedSnapshot) {
     auto reader = Space::open(folder, spec());
     auto retained = g::Snapshot<Space>::latest(reader);
@@ -577,6 +619,7 @@ TEST_F(MappedDisk, ReadinessAndReplacementDoNotRebindRetainedSnapshot) {
     EXPECT_EQ(retained.generation(), g::GenerationNumber::first());
     EXPECT_THROW(space->publish_ready(), m::DatabaseRefused);
 }
+
 TEST_F(MappedDisk, MissingPreparationIsNamedAndPlanHasNoTransactionCap) {
     std::vector<g::AllocationRequest> plan(23, {Count::bytes(50000), b::Alignment::word()});
     space->prepare_for(g::AllocationMark::start(), plan);
@@ -588,6 +631,7 @@ TEST_F(MappedDisk, MissingPreparationIsNamedAndPlanHasNoTransactionCap) {
     }
     EXPECT_NO_THROW(tx.publish());
 }
+
 TEST_F(MappedDisk, AddressSlicesAndRemappingPreserveRuntimeIdentity) {
     space->prepare_segment(m::SegmentNumber::first());
     g::BumpAllocator<Space> allocator(*space, g::AllocationMark::start(), spec().capacity);
@@ -606,6 +650,7 @@ TEST_F(MappedDisk, AddressSlicesAndRemappingPreserveRuntimeIdentity) {
     EXPECT_EQ(value.pointer->value.value(), 33U);
     EXPECT_EQ(decltype(value.pointer)::from_address(value.pointer.get()), value.pointer);
 }
+
 TEST_F(MappedDisk, WarmFollowsAllocateNothing) {
     space->prepare_segment(m::SegmentNumber::first());
     g::BumpAllocator<Space> allocator(*space, g::AllocationMark::start(), spec().capacity);
@@ -621,12 +666,14 @@ TEST_F(MappedDisk, WarmFollowsAllocateNothing) {
     EXPECT_EQ(b::NumberAccess::raw(allocations), 0U);
     EXPECT_EQ(total, 340000U);
 }
+
 TEST_F(MappedDisk, ReaderMappingReallyRefusesWrites) {
     space->prepare_segment(m::SegmentNumber::first());
     auto reader = Space::open(folder, spec());
     auto *raw = reader.view(m::SegmentNumber::first()).address(Offset::at(8192));
     EXPECT_DEATH({ *static_cast<volatile std::byte *>(raw) = std::byte{1}; }, "");
 }
+
 TEST_F(MappedDisk, LogicalSealRevokesAnotherWriterBeforeDurableSeal) {
     space->prepare_through(m::SegmentNumber::at(3));
     auto other = Space::open(folder, spec(), m::Access::writer);
@@ -642,6 +689,7 @@ TEST_F(MappedDisk, LogicalSealRevokesAnotherWriterBeforeDurableSeal) {
     EXPECT_EQ(other.view(m::SegmentNumber::first()).base(), raw);
     EXPECT_DEATH({ *static_cast<volatile std::byte *>(raw + 8192) = std::byte{1}; }, "");
 }
+
 TEST_F(MappedDisk, TwoUnitsHaveIndependentRootsNumbersAndReplacement) {
     auto child_spec = spec();
     child_spec.naming.handle.unit = c::UnitId::from_uuid(uuid(3));
@@ -663,6 +711,7 @@ TEST_F(MappedDisk, TwoUnitsHaveIndependentRootsNumbersAndReplacement) {
     space->mark_replaced();
     EXPECT_NO_THROW(second.begin());
 }
+
 TEST_F(MappedDisk, AbandonedPreparedPublicationQuarantinesOnlyWriter) {
     space->prepare_through(m::SegmentNumber::at(3));
     g::HeapLock::Name name;
@@ -682,6 +731,7 @@ TEST_F(MappedDisk, AbandonedPreparedPublicationQuarantinesOnlyWriter) {
     auto retried = retry.begin();
     EXPECT_EQ(retried.mark(), old.allocation_mark());
 }
+
 TEST_F(MappedDisk, RetryPreparedPublicationUsesOneCandidateAndExactExtent) {
     space->prepare_through(m::SegmentNumber::at(3));
     g::HeapLock::Name name;
@@ -697,6 +747,7 @@ TEST_F(MappedDisk, RetryPreparedPublicationUsesOneCandidateAndExactExtent) {
     EXPECT_EQ(space->seal_next().progress, m::SealProgress::completed);
     EXPECT_EQ(space->view(m::SegmentNumber::first()).end(), exact);
 }
+
 TEST_F(MappedDisk, SealedDamageIsLazyAndIndependentOfFilePermissions) {
     space->prepare_through(m::SegmentNumber::at(3));
     {
@@ -725,6 +776,7 @@ TEST_F(MappedDisk, SealedDamageIsLazyAndIndependentOfFilePermissions) {
     EXPECT_THROW(unchecked.get(), m::DatabaseRefused);
     EXPECT_EQ(reader.check_seal(m::SegmentNumber::first()), m::SealCheck::differs);
 }
+
 TEST_F(MappedDisk, WrongPhysicalLengthRefusedBeforeBodyExposure) {
     space->prepare_segment(m::SegmentNumber::first());
     const auto info = segment_info(m::SegmentNumber::first());
@@ -741,6 +793,7 @@ TEST_F(MappedDisk, WrongPhysicalLengthRefusedBeforeBodyExposure) {
         EXPECT_EQ(error.reason(), m::Refusal::wrong_length);
     }
 }
+
 TEST_F(MappedDisk, ReadOnlyInspectionAndCloseWriteNoBytes) {
     const auto names = folder.entries();
     ASSERT_EQ(names.size(), 1U);
@@ -755,10 +808,13 @@ TEST_F(MappedDisk, ReadOnlyInspectionAndCloseWriteNoBytes) {
                      .read(Offset::zero(), Count::kibibytes(64));
     EXPECT_EQ(after, before);
 }
+
 template <g::Checking Check> struct NativeWorld {
     using store = g::GenerationStore<Space, g::HeapLock, Check>;
+
     struct Cleanup {
         std::vector<std::filesystem::path> paths;
+
         ~Cleanup() {
             for (const auto &path : paths) {
                 try {
@@ -773,6 +829,7 @@ template <g::Checking Check> struct NativeWorld {
             }
         }
     };
+
     static auto make_store() {
         static Cleanup cleanup;
         auto path = std::filesystem::temp_directory_path() /
@@ -786,25 +843,32 @@ template <g::Checking Check> struct NativeWorld {
         space.prepare_through(m::SegmentNumber::at(3));
         return std::make_unique<store>(space, g::HeapLock::Name{});
     }
+
     static auto begin(store &s) {
         return s.begin();
     }
+
     static auto latest(const store &s) {
         return s.latest();
     }
+
     static auto publish(store &s, typename store::transaction &&tx) {
         return s.publish(std::move(tx));
     }
+
     static void abandon(store &s, typename store::transaction &&tx) {
         s.abandon(std::move(tx));
     }
 };
+
 using NativeWorlds =
     ::testing::Types<NativeWorld<g::Checking::checked>, NativeWorld<g::Checking::unchecked>>;
+
 namespace gyldan::generations::testing {
 INSTANTIATE_TYPED_TEST_SUITE_P(MappedNative, GenerationModel, ::NativeWorlds);
 INSTANTIATE_TYPED_TEST_SUITE_P(MappedNative, ProviderModel, ::NativeWorlds);
 } // namespace gyldan::generations::testing
+
 namespace gyldan::store::testing {
 INSTANTIATE_TYPED_TEST_SUITE_P(MappedNative, AllocationConformance, ::NativeWorlds);
 }

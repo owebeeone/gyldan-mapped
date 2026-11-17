@@ -1,5 +1,6 @@
 #include <gyldan/mapped/mapped.h>
 int other();
+
 int main() {
     auto bytes = gyldan::mapped::encode_segment_header(gyldan::mapped::SegmentNumber::first(),
                                                        gyldan::mapped::Tier::of(1),

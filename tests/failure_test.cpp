@@ -6,20 +6,26 @@ namespace f = gyldan::files;
 namespace g = gyldan::generations;
 namespace b = gyldan::base;
 namespace c = gyldan::catalog;
+
 namespace {
 struct ObservedFile : f::DiskFolders::folder::file {
     using Base = f::DiskFolders::folder::file;
+
     explicit ObservedFile(Base file) : Base(std::move(file)) {}
+
     ObservedFile(ObservedFile &&) noexcept = default;
     ObservedFile &operator=(ObservedFile &&) noexcept = default;
+
     ~ObservedFile() {
         ++destructions;
     }
+
     inline static unsigned destructions = 0;
     inline static bool fail_guard = false;
     inline static unsigned writes = 0;
     inline static bool fail_sync = false;
     inline static unsigned syncs = 0;
+
     auto sync() {
         ++syncs;
         if (std::exchange(fail_sync, false)) {
@@ -28,10 +34,12 @@ struct ObservedFile : f::DiskFolders::folder::file {
         }
         return Base::sync();
     }
+
     void write_at(b::ByteOffset at, b::ByteView bytes) {
         ++writes;
         Base::write_at(at, bytes);
     }
+
     void make_read_only() {
         if (std::exchange(fail_guard, false)) {
             throw f::IoError(f::IoFault::make_file_read_only,
@@ -41,13 +49,16 @@ struct ObservedFile : f::DiskFolders::folder::file {
         Base::make_read_only();
     }
 };
+
 struct ObservedMapping {
     f::Mapping mapping;
     inline static std::atomic<bool> fail{false};
     inline static std::atomic<unsigned> maps{0};
+
     static constexpr auto unit() noexcept {
         return f::Mapping::unit();
     }
+
     static ObservedMapping map(f::DiskFolders::folder::file &file, b::Alignment alignment,
                                f::MappingAccess access,
                                f::AddressLimit limit = f::AddressLimit::none()) {
@@ -58,28 +69,37 @@ struct ObservedMapping {
         }
         return {f::Mapping::map(file, alignment, access, limit)};
     }
+
     auto base() const noexcept {
         return mapping.base();
     }
+
     auto length() const noexcept {
         return mapping.length();
     }
+
     auto access() const noexcept {
         return mapping.access();
     }
+
     void make_read_only() {
         mapping.make_read_only();
     }
+
     auto make_durable(b::ByteOffset at, b::ByteCount count) {
         return mapping.make_durable(at, count);
     }
 };
+
 struct ObservedFolder : f::DiskFolders::folder {
     using Base = f::DiskFolders::folder;
     using file = ObservedFile;
+
     explicit ObservedFolder(Base folder) : Base(std::move(folder)) {}
+
     inline static bool fail_after_prepare = false;
     inline static bool fail_remove = false;
+
     template <class Prepare> auto create(const f::FileName &name, Prepare &&prepare) {
         return Base::create(name, [&](auto &file) {
             ObservedFile opened(std::move(file));
@@ -92,13 +112,17 @@ struct ObservedFolder : f::DiskFolders::folder {
             }
         });
     }
+
     file open(const f::FileName &name, f::OpenOptions options = {}) {
         return file(Base::open(name, options));
     }
+
     file open(const f::TemporaryName &name) {
         return file(Base::open(name));
     }
+
     using Base::remove;
+
     auto remove(const f::FileName &name) {
         if (fail_remove) {
             throw f::IoError(f::IoFault::remove, std::make_error_code(std::errc::permission_denied),
@@ -107,7 +131,9 @@ struct ObservedFolder : f::DiskFolders::folder {
         return Base::remove(name);
     }
 };
+
 using Space = m::SegmentFiles<m::MappedTraits<ObservedFolder, ObservedMapping>>;
+
 static m::UnitSpec settings() {
     const auto first = b::Uuid::parse("00000000-0000-0000-0000-000000000001");
     const auto second = b::Uuid::parse("00000000-0000-0000-0000-000000000002");
@@ -117,6 +143,7 @@ static m::UnitSpec settings() {
             m::Tier::of(1),
             m::SegmentSize::smallest()};
 }
+
 class MappedFailures : public ::testing::Test {
   protected:
     std::filesystem::path path = std::filesystem::temp_directory_path() /
@@ -126,6 +153,7 @@ class MappedFailures : public ::testing::Test {
         std::filesystem::create_directories(path);
         return ObservedFolder(folders.open(f::FolderPath::from_native(path)));
     }();
+
     void TearDown() override {
         ObservedFile::fail_guard = false;
         ObservedFile::fail_sync = false;
@@ -138,6 +166,7 @@ class MappedFailures : public ::testing::Test {
         std::filesystem::remove_all(path);
     }
 };
+
 TEST_F(MappedFailures, FinalCurrentReadinessRetainsItsLastBackingPinUntilTokenDestruction) {
     auto ready = [&] {
         auto space = Space::create_unit(folder, settings());
@@ -151,6 +180,7 @@ TEST_F(MappedFailures, FinalCurrentReadinessRetainsItsLastBackingPinUntilTokenDe
     EXPECT_EQ(std::move(ready).publish(), Space::Activation::consumed);
     EXPECT_EQ(ObservedFile::destructions, before);
 }
+
 TEST_F(MappedFailures, ActivationSyncFailureLeavesCandidateUnavailableAndFinalStepDoesNoIo) {
     auto spec = settings();
     spec.initial_availability = m::Availability::rebuilding;
@@ -169,6 +199,7 @@ TEST_F(MappedFailures, ActivationSyncFailureLeavesCandidateUnavailableAndFinalSt
     EXPECT_EQ(ObservedFile::writes, writes);
     EXPECT_EQ(ObservedFile::syncs, syncs);
 }
+
 TEST_F(MappedFailures, FailedOldReplacementSyncCannotAuthorizeCandidateActivation) {
     auto old = Space::create_unit(folder, settings());
     old.record_boot();
@@ -190,6 +221,7 @@ TEST_F(MappedFailures, FailedOldReplacementSyncCannotAuthorizeCandidateActivatio
     old.mark_replaced_durable(token);
     EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::ready);
 }
+
 TEST_F(MappedFailures, MappingFailureAfterNamingCleansOwnedRootAndPreservesCause) {
     ObservedMapping::fail = true;
     try {
@@ -208,6 +240,7 @@ TEST_F(MappedFailures, MappingFailureAfterNamingCleansOwnedRootAndPreservesCause
     EXPECT_TRUE(folder.leftovers().empty());
     EXPECT_NO_THROW(Space::create_unit(folder, settings()));
 }
+
 TEST_F(MappedFailures, FailedSegmentCreationAndAttachmentCanRetryInSameOpen) {
     auto space = Space::create_unit(folder, settings());
     space.record_boot();
@@ -221,6 +254,7 @@ TEST_F(MappedFailures, FailedSegmentCreationAndAttachmentCanRetryInSameOpen) {
     EXPECT_EQ(folder.entries().size(), 1U);
     EXPECT_NO_THROW(space.prepare_segment(m::SegmentNumber::first()));
 }
+
 TEST_F(MappedFailures, CleanupFailureReportsValidSurvivingFileAndRetryRevalidatesIt) {
     auto space = Space::create_unit(folder, settings());
     space.record_boot();
@@ -239,6 +273,7 @@ TEST_F(MappedFailures, CleanupFailureReportsValidSurvivingFileAndRetryRevalidate
     EXPECT_NO_THROW(space.prepare_segment(m::SegmentNumber::first()));
     EXPECT_EQ(folder.entries().size(), 2U);
 }
+
 TEST_F(MappedFailures, ColdIoFailurePropagatesInBothPoliciesAndWarmReadsMapNothing) {
     auto space = Space::create_unit(folder, settings());
     space.record_boot();
@@ -261,6 +296,7 @@ TEST_F(MappedFailures, ColdIoFailurePropagatesInBothPoliciesAndWarmReadsMapNothi
     EXPECT_EQ(ObservedMapping::maps.load(), maps);
     EXPECT_EQ(reader.standing(), m::Standing::current);
 }
+
 TEST_F(MappedFailures, NativeGuardFailurePreservesDurableSealAndRetryWritesNoBytes) {
     auto space = Space::create_unit(folder, settings());
     space.record_boot();

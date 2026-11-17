@@ -5,6 +5,7 @@
 namespace gyldan::mapped::detail {
 static_assert(sizeof(void *) == 8);
 static_assert(std::atomic_ref<std::uintptr_t>::is_always_lock_free);
+
 struct AddressRegistration {
     void *context;
     const void *binding;
@@ -13,6 +14,7 @@ struct AddressRegistration {
     std::uint64_t capacity;
     std::atomic<std::uint64_t> end;
 };
+
 // The probe's direct 4 MiB lookup, with storage supplied entirely by Files.
 // Registry mutation is serialized; admitted reads perform no allocation/OS call.
 template <class Reservation> class AddressTable {
@@ -35,6 +37,7 @@ template <class Reservation> class AddressTable {
         }
         return found;
     }
+
     static void install(AddressRegistration &record) {
         std::lock_guard guard(mutex_);
         if (!memory_) {
@@ -51,6 +54,7 @@ template <class Reservation> class AddressTable {
                 .store(reinterpret_cast<std::uintptr_t>(&record), std::memory_order_release);
         }
     }
+
     static void remove(AddressRegistration &record) noexcept {
         auto *table = table_.load(std::memory_order_acquire);
         if (!table) {
