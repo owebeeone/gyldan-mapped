@@ -423,12 +423,11 @@ journals.
   created, opened, trusted, made again and marked as replaced on their own,
   so nothing here makes the writer of one unit wait for the writer of
   another.
-- **MAP-53.** Whether one segment space holds one unit, with a series of
-  segment numbers of its own, or several units under one series is open
-  decision 3 of gyldan-generations, and gyldan-mapped does what is decided
-  there. The interface below is written for the first, as that repository's
-  is: a space is one unit's, and an open of a database holds a space for
-  each unit it uses.
+- **MAP-53.** One segment space holds one independently published unit/tier,
+  with its own segment-number series, publication word and allocation mark.
+  A database open uses a separate space for each unit it needs. This settles
+  generations' integration decision 3; an ordinary cross-tier pointer is a
+  pointer into another space and is refused by checked access.
 
 ### Access
 

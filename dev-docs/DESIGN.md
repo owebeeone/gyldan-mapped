@@ -1,8 +1,11 @@
 # gyldan-mapped design
 
-Status: 16 November 2026. Design for implementation, not a claim of completed
-platform code or runtime verification. [REQUIREMENTS.md](REQUIREMENTS.md) is
-authoritative. API spellings and the format choices below are proposals.
+Status: 17 November 2026. The selected native implementation and provider
+handshake are recorded in [API.md](API.md); executed evidence and remaining
+integration boundaries are in [VALIDATION.md](VALIDATION.md).
+[REQUIREMENTS.md](REQUIREMENTS.md) remains authoritative. The detailed rationale
+below predates implementation; API.md supersedes its proposed module split
+and illustrative signatures.
 MAP-23 settles CRC-32C for both contents and seal-record checksums. MAP-7 and
 CAT-23/24 assign segment/root header interpretation to mapped, supplied to
 the catalogue through shared. Common headers stay immutable under CAT-64.
@@ -94,7 +97,7 @@ Retained stale reads additionally retain all backing needed by their captured
 view, including targets not yet mapped when the commit failed.
 
 An independently committed unit has its own tier space and direct table of
-segment slots. Segment numbers are proposed to be **local to that tier
+segment slots. Segment numbers are **local to that tier
 space**, as in the generations design. The fixed 16-bit index capacity makes
 lookup independent of database size; typed exhaustion fails rather than wraps.
 The source-address registration identifies which open and tier own a stored
@@ -696,7 +699,7 @@ helper processes on each target system.
 | MAP-43, MAP-62 | Replacement | Mark rebuilding before replay, keep candidates unavailable, mark old root replaced and activate only a complete incarnation. Current readers refuse appropriately; retained stale snapshots keep captured reads without retargeting. Interrupt every transition with shared's harness. |
 | MAP-44, MAP-45 | Boot and replacement | Record the boot before visibility, never clear a replaced mark, and classify later missing/foreign old-set members as replaced. Retained stale backing uses its separate captured-read contract. |
 | MAP-46 | Derived state | Delete all mapped files and reconstruct them using no private information absent from journal/assembly inputs. |
-| MAP-52, MAP-53 | Independent units | Equal segment numbers in two units resolve separately; writers publish independently and replacement affects only the selected set. One-unit-per-space remains the proposed form pending GEN open decision 3. |
+| MAP-52, MAP-53 | Independent units | Equal segment numbers in two units resolve separately; writers publish independently and replacement affects only the selected set. One-unit-per-space is the selected provider form. |
 | MAP-61 | Read-only access | All trust, rebuilding and replacement checks perform zero shared writes and take no locks, including after restart. |
 | MAP-70, MAP-71 | Named refusals | One fixture for each required reason; assert structured codes rather than error-text matching. Permission/address-space/mapping failures retain files' I/O error and cause, and later retry can succeed. |
 
@@ -766,7 +769,7 @@ or authorization to change dependencies:
 | MAP-15 and GEN-22/23/29 distinguish initial physical mapping, required first-use validation, later attachment and admitted-target pointer access. | Build the mapped/generations fixture in checked and unchecked modes: map the initial selected set without a blanket body scan, validate before body exposure, attach later growth through direct stored/runtime pointers, and distinguish checksum damage from ordinary I/O failure. Retry I/O failure without a partial registry entry or stale session. Measure allocation-free/no-OS admitted warm follows. This verifies the accepted contract; no caller prewarming policy remains to decide. |
 | MAP-21/25/26/90 settle mapped body sync, file-handle seal write, file sync and then filesystem protection. | Native macOS/Linux/Windows tests must prove mixed-I/O ordering, File.read metadata observation, unchanged protected body bytes and distinct guard-only failure. The files permission capability is authorized; no permission-based trust or checksum cache is authorized. |
 | MAP-20 precreates configured-size segments without commit waits; any finite reserve can be exhausted, and GEN-32/37 preserve deterministic placement and refuse individually oversized allocations. | Demonstrate an admission/preparation schedule for supported transactions with any number of fitting objects, including failures and multi-segment records, without an arbitrary transaction-size cap. Dynamic larger segments are deferred. |
-| MAP-13/20/28 use GEN-30/34/95's retained fixed-capacity files. MAP-53 and address-table composition refer to GEN open decisions 3 and 4. | Retain files on ordinary abort and reuse them at rollover. The proposed one-unit-per-space layout does not replace the common pointer-table contract. Variable-size reuse and EOF trim are deferred, not first-build proof gates. |
+| MAP-13/20/28 use GEN-30/34/95's retained fixed-capacity files. MAP-53 and address-table composition refer to GEN integration decisions 3 and 4. | Retain files on ordinary abort and reuse them at rollover. The proposed one-unit-per-space layout does not replace the common pointer-table contract. Variable-size reuse and EOF trim are deferred, not first-build proof gates. |
 
 ## Implementation sequence and completion
 

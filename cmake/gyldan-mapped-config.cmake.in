@@ -1,0 +1,9 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(gyldan-base CONFIG)
+find_dependency(gyldan-store CONFIG)
+find_dependency(gyldan-generations CONFIG)
+find_dependency(gyldan-files CONFIG)
+find_dependency(gyldan-catalog CONFIG)
+include("${CMAKE_CURRENT_LIST_DIR}/gyldan-mapped-targets.cmake")
+

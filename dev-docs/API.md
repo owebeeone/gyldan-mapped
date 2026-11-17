@@ -1,0 +1,175 @@
+# Mapped API and generations adapter
+
+17 November 2026. Selected implementation interfaces for the initial native
+binding. Requirements remain authoritative. Shared supplies policy and writer
+authority; no journal/model dependency or implicit writer lock is added.
+
+## Public headers
+
+| Header under `include/gyldan/mapped/` | Responsibility |
+| --- | --- |
+| `types.h` | Unit configuration, semantic states, named refusals and seal results. |
+| `segment_header.h` | Canonical segment/root/seal codecs and Catalog kind readers. |
+| `address_table.h` | Direct process registry over Files-reserved storage. |
+| `segment_protocol.h` | Substitutable seal ordering over native or buffered images. |
+| `segment_files.h` | Traits, stable open context, files, mapping, admission, jobs and control. |
+| `mapped.h` | Convenience include. |
+
+`MappedTraits<Folder, Mapping, Reservation, Boot, Uuids>` substitutes all file,
+mapping, reservation, boot and identity services. Defaults use gyldan-files.
+Protocol tests substitute an explicitly named buffered image, not a pretend
+implementation of Files' native mapping. Public disk operations never reach
+around Files to filesystem APIs. Tests use standard filesystem operations only
+to arrange and remove their own fixture directories.
+
+## Unit facade
+
+`UnitSpec` carries Catalog's `NamingContext` (database, stem, unit and direct
+parents), `WorkingSetId`, generations' `Tier`, configured `SegmentSize`, and
+initial availability. One space holds one unit/tier. Segment numbers are local
+to that unit. Multiple spaces share the native process address registry.
+Different opens have different process identities and mappings.
+
+```cpp
+using Space = gyldan::mapped::SegmentFiles<>;
+auto created = Space::create_unit(folder, spec, boot, uuids);
+auto reader = Space::open(folder, spec, Access::reader, boot, uuids);
+auto writer = Space::open(folder, spec, Access::writer, boot, uuids);
+```
+
+The caller chooses the active working-set ID; a filename is not activation
+evidence. `Access::rebuilding` is the owner's private reconstruction access.
+Create replacement candidates with rebuilding initial availability. Ordinary
+current opens and snapshot captures refuse rebuilding/replaced controls.
+Untrusted boot metadata remains observable through `trust()`; Shared must
+decide whether rebuilding is required before serving current data.
+
+`view(number)` admits or attaches a target. `state(number)` only observes physical
+mapping. `unmap(number)` requires caller quiescence and keeps number/FileId/physical
+identity binding. Runtime coordinate pointers remain valid across remapping;
+raw addresses and references do not. `database()`, `unit()` and `standing()`
+report identity and replacement status. `pin()` privately retains backing for
+captured snapshots.
+
+## Capacity and allocation
+
+`prepare_segment(number)` is idempotent preparation; `prepare_through(last)`
+prepares a range. `create_segment(number, bytes)` is explicit creation and
+refuses an occupied number or invalid configured size with generations' error.
+Files are fully allocated at their configured physical capacity, initialized
+only in their header ranges and never grown or trimmed.
+
+`prepare_for(published_mark, span<generations::AllocationRequest>)` simulates
+the deterministic allocator, including metadata, alignment and the publication
+descriptor. It creates/maps/admits all required files before application.
+It does not advance an allocation mark or consume committed numbers. A plan
+may conservatively overestimate work. Allocation must not exceed its admitted
+plan; otherwise the provider reports `preparation_required` before that
+allocation changes its mark. Shared can abandon and retry after further
+preparation. This is an explicit admission/retry policy, not an arbitrary
+transaction-size ceiling or a background precreation promise.
+
+`AllocationIndex` and initial-generation image construction belong to
+generations. Mapped does not decode the private object/allocation prefix.
+The process-private holder index uses one pointer per eight capacity bytes;
+this is a simple initial binding, not a memory-usage optimum.
+
+## Generations provider handshake
+
+The facade meets `DatabaseSpace` and `SealingProvider` with static operations
+over a stable `context*`:
+
+| Operation | Contract |
+| --- | --- |
+| `identity`, `capacity`, `locate` | Stable semantic identity, configured capacity and lock-free direct address lookup. |
+| `view` | Physical length/identity validation, cold attachment, required CRC admission, exact or provisional body bounds. Original I/O failures propagate. |
+| `address(ctx, number, offset)` | Unchecked admitted fast path through the base cache; a miss performs the same cold admission as `view`. |
+| `allocation_view`, `create` | Claim prepared capacity; no filesystem creation or cold directory probe during admitted allocation. |
+| `publication` | Aligned external atomic word; generations owns its pointer encoding. |
+| `register_allocation`, `allocation_at` | Delegate process-private holder lookup to generations. |
+| `check_current` | Acquire checks before/after a current publication capture. Retained captures skip current readiness. |
+| `observe_snapshot` | Nonthrowing monotone publication-frontier observation. No mapping/protection or integrity work. |
+| `begin_write` | Refresh logical seals and revoke stale writable mappings before allocation. |
+| `prepare_publication(ctx, generation, mark, span<FrozenExtent>)` | Copy/prepare exact extents and complete fallible protection before the caller's visibility hook. |
+| `publication_succeeded(ctx) noexcept` | Mark completed lower segments logically sealed and dispatch already-prepared jobs after visibility. |
+| `abandon_publication(ctx) noexcept` | Quarantine a writer context if native protection preparation occurred. No file writes. |
+
+`SegmentView` reports number, tier, physical capacity, body bounds, sealing state
+and known original sealing generation. Prepared protection is not itself a
+published logical seal. The published frontier can prove logical immutability
+before an exact durable extent arrives; that provisional bound remains full
+validated capacity. Existing snapshot/allocation bounds still apply.
+
+The allocator freezes retained used ends after rewind and before publication.
+The descriptor is allocated once. Hook failure permits retry of that same
+candidate. Abandoning after protection requires a fresh writer context and
+does not invalidate old retained snapshots. Abandoning without revocation has
+ordinary rewind/reuse behavior.
+
+## Sealing and readiness
+
+`seal_segment(number, generation, used_end)` is the explicit owner replay of a
+published seal request. `seal_next()` processes one queued job, and can be run
+by an independent executor under the caller's separate seal-job authority.
+It does not hold a unit writer lock, and imposes no one-segment backlog bound.
+Destruction does not start or finish jobs. Pending published jobs remain
+serviceable even if the transaction writer context is quarantined.
+
+The seal protocol is read-only mapped-body durability, bounded file-handle seal
+write, file sync, then filesystem protection. `SealResult` distinguishes idle,
+completed and protection-only failure, preserves the exact guard exception and
+returns the durable seal when one exists. Guard retry does not rewrite the body
+or valid seal. `check_seal` compares the recorded body CRC; `sealed_by` reports
+the original sealing generation. `refresh_seals(mark)` uses both the supplied
+published frontier and file-read seal records. It never guesses used extents
+from the last transaction's final offset.
+
+`record_boot`, `mark_rebuilding`, `mark_replaced` require caller writer authority.
+The replaced marker is permanent. `prepare_ready()` performs fallible checks
+after Shared has completed reconstruction and recorded its boot. Its move-only
+`ReadyActivation` token's rvalue `publish() noexcept` performs only the final
+release store and returns `ready`, `replaced`, or `consumed`. `publish_ready()`
+is a checked convenience combining preparation and publication.
+
+## Wire layout
+
+Every number is big-endian. No host-order marker is stored. Catalog owns the
+immutable common header, identities, ancestry and working-set coordinates.
+All body/object offsets are absolute from the beginning of the file. Bodies
+start at 4096; the fixed root file has Files' 64 KiB mapping-unit length.
+
+The segment kind header is 80 bytes: 8-byte kind signature, 8-byte capacity,
+2-byte number, 2-byte tier, four reserved bytes, CRC-32C over the first 24 bytes,
+four reserved bytes, then a 48-byte seal. The seal holds an 8-byte signature,
+8-byte contents length, 4-byte contents CRC, reserved word, 8-byte sealing
+generation, reserved word, CRC-32C over its first 40 bytes and reserved word.
+Contents length is `used_end - 4096`. A failed seal CRC means unsealed; a
+CRC-valid impossible extent is damage. Physical EOF always remains capacity.
+
+The root kind header is 256 bytes: signature/capacity/tier and immutable CRC
+in its first 32 bytes; atomic publication, replaced and readiness words at
+relative offsets 32, 40 and 48; a boot record at offset 64 containing length,
+up to 64 identity bytes and its own CRC. The first generation descriptor lives
+in the root body and is built by generations before Catalog publishes the name.
+
+The native address registry covers addresses below 2^48, one entry per 4 MiB
+slice, reserving 512 MiB through Files. Windows commits that table; Unix uses
+zero-backed sparse reservation. The normal single linked runtime shares one
+registry among all its mapped spaces. Independently loaded copies of the
+runtime require an explicit shared-registry ABI; that embedding is not supplied
+by this initial package.
+
+## Failure boundaries
+
+System failures remain Files errors; a creation failure can preserve the
+primary exception plus cleanup failures and observed namespace state in
+`files::CreationFailed`. Post-naming mapping failure removes only the creator's
+verified physical file when cleanup succeeds. Cleanup failure can leave a
+complete valid winner: retry revalidates it instead of overwriting it. Leftovers
+are never automatically removed by mapped. Shared/Catalog authorize that work.
+
+Cold attachment never publishes a usable address registration until admission
+succeeds. An I/O error does not stale existing reads and can be retried. A mapped
+but unverified body is not admitted. Warm pointer follow/address lookup does no
+allocation, parsing, locking or OS work. Unmap/close require quiescence, remove
+registrations before releasing mappings and write no shared bytes.
