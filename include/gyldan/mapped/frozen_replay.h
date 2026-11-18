@@ -236,22 +236,26 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
                         number, detail::raw(context->spec.capacity), std::nullopt);
                 });
             if (cloned_segment) {
-                segment->opened_origin = cloned_segment->opened_origin;
-                segment->sealing_origin = cloned_segment->sealing_origin;
+                {
+                    std::lock_guard seal_guard(cloned_segment->seal_mutex);
+                    segment->opened_origin = cloned_segment->opened_origin;
+                    segment->sealing_origin = cloned_segment->sealing_origin;
+                    if (preserve_clone_seal) {
+                        segment->seal = cloned_segment->seal;
+                        segment->pending = cloned_segment->pending;
+                        segment->job = cloned_segment->job;
+                        segment->sealed_generation.store(
+                            cloned_segment->sealed_generation.load(std::memory_order_acquire),
+                            std::memory_order_relaxed);
+                        segment->registration.end.store(
+                            cloned_segment->registration.end.load(std::memory_order_acquire),
+                            std::memory_order_relaxed);
+                    }
+                }
                 if (preserve_clone_seal) {
-                    segment->seal = cloned_segment->seal;
-                    segment->pending = cloned_segment->pending;
-                    segment->sealed_generation.store(
-                        cloned_segment->sealed_generation.load(std::memory_order_acquire),
-                        std::memory_order_relaxed);
                     segment->mapping->make_read_only();
                     segment->immutable.store(true, std::memory_order_relaxed);
                     segment->logically_sealed.store(true, std::memory_order_relaxed);
-                    segment->registration.end.store(
-                        cloned_segment->registration.end.load(std::memory_order_acquire),
-                        std::memory_order_relaxed);
-                    segment->job.store(cloned_segment->job.load(std::memory_order_acquire),
-                                       std::memory_order_relaxed);
                 }
             }
             Space::admit(*segment);

@@ -56,6 +56,78 @@ static void signal(f::DiskFolders::folder &folder, std::string_view name) {
     folder.create(marker(name), [](auto &file) { file.append(b::Bytes{1}); });
 }
 
+static bool wait_for_signal(f::DiskFolders::folder &folder, std::string_view name) {
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    while (!exists(folder, name)) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
+static int seal_process(f::DiskFolders::folder &folder, std::string_view mode) {
+    const auto unit = spec();
+    const auto lock_name = [&](c::LockPurpose purpose) {
+        return f::LockName<f::DiskFolders::folder>(
+            folder,
+            marker(c::lock_file_of(unit.naming.handle.database, unit.naming.handle.unit, purpose)
+                       .text()));
+    };
+    using Lock = f::DiskFolders::folder::lock;
+    const auto writer_name = lock_name(c::LockPurpose::writer);
+    const auto seal_name = lock_name(c::LockPurpose::seal_job);
+    if (mode == "seal-worker") {
+        auto space = Space::open(folder, unit, m::Access::writer);
+        {
+            Lock held(writer_name);
+            g::Writer<Space, Lock> writer(space, held, unit.capacity);
+            auto tx = writer.begin();
+            tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+            tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+            tx.publish();
+        }
+        Lock held(seal_name);
+        signal(folder, "seal-job-held");
+        if (!wait_for_signal(folder, "seal-writer-published")) {
+            return 21;
+        }
+        return space.seal_next().progress == m::SealProgress::completed ? 0 : 22;
+    }
+    if (mode == "seal-contender" && !wait_for_signal(folder, "seal-job-held")) {
+        return 23;
+    }
+    Lock held(writer_name);
+    auto space = Space::open(folder, unit, m::Access::writer);
+    g::Writer<Space, Lock> writer(space, held, unit.capacity);
+    if (mode == "seal-contender") {
+        try {
+            Lock unexpected(seal_name);
+            return 24;
+        } catch (const f::LockBusy &) {
+            // Maintenance drops its attempt. The ordinary writer can publish
+            // under writer authority while another process holds the seal lease.
+        }
+        auto tx = writer.begin();
+        auto word = tx.create<Word>();
+        word.address->value = std::uint64_t{73};
+        tx.set_root(g::RootSlot::at(0), word.pointer);
+        tx.publish();
+        signal(folder, "seal-writer-published");
+        return 0;
+    }
+    Lock seal_held(seal_name);
+    const auto snapshot = writer.latest();
+    const auto word = snapshot.root<Word>(g::RootSlot::at(0));
+    return !word.is_null() && word->value.value() == 73 &&
+                   space.check_seal(m::SegmentNumber::first()) == m::SealCheck::matches &&
+                   space.sealed_by(m::SegmentNumber::first()) == g::GenerationNumber::first().next()
+               ? 0
+               : 25;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         return 2;
@@ -64,6 +136,9 @@ int main(int argc, char **argv) {
         const std::string mode(argv[1]);
         f::DiskFolders folders;
         auto folder = folders.open(f::FolderPath::from_native(std::filesystem::path(argv[2])));
+        if (mode.starts_with("seal-")) {
+            return seal_process(folder, mode);
+        }
         if (mode == "create" || mode.starts_with("race-create")) {
             const auto racer = mode.ends_with("-a") ? "a" : "b";
             if (mode.starts_with("race-create")) {

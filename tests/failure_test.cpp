@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <gyldan/mapped/mapped.h>
 #include <filesystem>
+#include <future>
 namespace m = gyldan::mapped;
 namespace f = gyldan::files;
 namespace g = gyldan::generations;
@@ -20,15 +21,15 @@ struct ObservedFile : f::DiskFolders::folder::file {
         ++destructions;
     }
 
-    inline static unsigned destructions = 0;
-    inline static bool fail_guard = false;
-    inline static unsigned writes = 0;
-    inline static bool fail_sync = false;
-    inline static unsigned syncs = 0;
+    inline static std::atomic<unsigned> destructions{0};
+    inline static std::atomic<bool> fail_guard{false};
+    inline static std::atomic<unsigned> writes{0};
+    inline static std::atomic<bool> fail_sync{false};
+    inline static std::atomic<unsigned> syncs{0};
 
     auto sync() {
         ++syncs;
-        if (std::exchange(fail_sync, false)) {
+        if (fail_sync.exchange(false)) {
             throw f::IoError(f::IoFault::sync_file, std::make_error_code(std::errc::io_error),
                              f::IoSubject::system(f::SystemResource::address_space));
         }
@@ -41,7 +42,7 @@ struct ObservedFile : f::DiskFolders::folder::file {
     }
 
     void make_read_only() {
-        if (std::exchange(fail_guard, false)) {
+        if (fail_guard.exchange(false)) {
             throw f::IoError(f::IoFault::make_file_read_only,
                              std::make_error_code(std::errc::permission_denied),
                              f::IoSubject::system(f::SystemResource::address_space));
@@ -53,6 +54,8 @@ struct ObservedFile : f::DiskFolders::folder::file {
 struct ObservedMapping {
     f::Mapping mapping;
     inline static std::atomic<bool> fail{false};
+    inline static std::atomic<bool> fail_protection{false};
+    inline static thread_local const std::function<void()> *before_durable = nullptr;
     inline static std::atomic<unsigned> maps{0};
 
     static constexpr auto unit() noexcept {
@@ -83,10 +86,17 @@ struct ObservedMapping {
     }
 
     void make_read_only() {
+        if (fail_protection.exchange(false)) {
+            throw f::IoError(f::IoFault::map, std::make_error_code(std::errc::permission_denied),
+                             f::IoSubject::system(f::SystemResource::address_space));
+        }
         mapping.make_read_only();
     }
 
     auto make_durable(b::ByteOffset at, b::ByteCount count) {
+        if (before_durable) {
+            (*before_durable)();
+        }
         return mapping.make_durable(at, count);
     }
 };
@@ -158,6 +168,7 @@ class MappedFailures : public ::testing::Test {
         ObservedFile::fail_guard = false;
         ObservedFile::fail_sync = false;
         ObservedMapping::fail = false;
+        ObservedMapping::fail_protection = false;
         ObservedFolder::fail_after_prepare = false;
         ObservedFolder::fail_remove = false;
         for (const auto &name : folder.entries()) {
@@ -174,11 +185,11 @@ TEST_F(MappedFailures, FinalCurrentReadinessRetainsItsLastBackingPinUntilTokenDe
         auto replay = space.begin_current_replay(space.snapshot());
         return space.prepare_current_ready(std::move(replay), space.snapshot().head());
     }();
-    const auto before = ObservedFile::destructions;
+    const auto before = ObservedFile::destructions.load();
     EXPECT_EQ(std::move(ready).publish(), Space::Activation::ready);
-    EXPECT_EQ(ObservedFile::destructions, before);
+    EXPECT_EQ(ObservedFile::destructions.load(), before);
     EXPECT_EQ(std::move(ready).publish(), Space::Activation::consumed);
-    EXPECT_EQ(ObservedFile::destructions, before);
+    EXPECT_EQ(ObservedFile::destructions.load(), before);
 }
 
 TEST_F(MappedFailures, ActivationSyncFailureLeavesCandidateUnavailableAndFinalStepDoesNoIo) {
@@ -194,10 +205,10 @@ TEST_F(MappedFailures, ActivationSyncFailureLeavesCandidateUnavailableAndFinalSt
     EXPECT_EQ(candidate.availability(), m::Availability::rebuilding);
     EXPECT_THROW(Space::open(folder, spec), m::DatabaseRefused);
     candidate.make_candidate_durable(token);
-    const auto writes = ObservedFile::writes, syncs = ObservedFile::syncs;
+    const auto writes = ObservedFile::writes.load(), syncs = ObservedFile::syncs.load();
     EXPECT_EQ(candidate.activate(std::move(token)), Space::Activation::ready);
-    EXPECT_EQ(ObservedFile::writes, writes);
-    EXPECT_EQ(ObservedFile::syncs, syncs);
+    EXPECT_EQ(ObservedFile::writes.load(), writes);
+    EXPECT_EQ(ObservedFile::syncs.load(), syncs);
 }
 
 TEST_F(MappedFailures, FailedOldReplacementSyncCannotAuthorizeCandidateActivation) {
@@ -313,10 +324,97 @@ TEST_F(MappedFailures, NativeGuardFailurePreservesDurableSealAndRetryWritesNoByt
     ASSERT_TRUE(result.durable_seal);
     EXPECT_TRUE(result.protection_error);
     EXPECT_EQ(space.check_seal(m::SegmentNumber::first()), m::SealCheck::matches);
-    const auto writes = ObservedFile::writes;
+    const auto writes = ObservedFile::writes.load();
     result = space.seal_next();
     EXPECT_EQ(result.progress, m::SealProgress::completed);
     EXPECT_TRUE(result.durable_seal);
-    EXPECT_EQ(ObservedFile::writes, writes);
+    EXPECT_EQ(ObservedFile::writes.load(), writes);
+}
+
+TEST_F(MappedFailures, ExplicitSealRetriesProtectionAndKeepsTheRecordedGeneration) {
+    auto original = Space::create_unit(folder, settings());
+    original.record_boot();
+    original.prepare_through(m::SegmentNumber::at(3));
+    const auto first = m::SegmentNumber::first();
+    g::HeapLock::Name name;
+    g::Writer<Space> writer(original, name, settings().capacity);
+    auto tx = writer.begin();
+    tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+    const auto end = tx.mark().next_free();
+    tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+    tx.publish();
+    const auto generation = writer.latest().generation();
+
+    auto reopened = Space::open(folder, settings(), m::Access::writer);
+    ObservedMapping::fail_protection = true;
+    EXPECT_THROW(reopened.seal_segment(first, generation, end), f::IoError);
+    EXPECT_FALSE(reopened.sealed_by(first));
+    EXPECT_EQ(reopened.seal_next().progress, m::SealProgress::idle);
+    ASSERT_EQ(reopened.seal_segment(first, generation, end).sealed_by(), generation);
+    const auto earlier = g::GenerationNumber::first();
+    EXPECT_EQ(reopened.seal_segment(first, earlier, end).sealed_by(), generation);
+    ASSERT_EQ(reopened.seal_next().progress, m::SealProgress::completed);
+    EXPECT_EQ(reopened.seal_segment(first, earlier, end).sealed_by(), generation);
+    EXPECT_EQ(reopened.seal_next().progress, m::SealProgress::idle);
+    auto reader = Space::open(folder, settings());
+    EXPECT_EQ(reader.sealed_by(first), generation);
+    EXPECT_EQ(reader.view(first).end(), end);
+}
+
+TEST_F(MappedFailures, PendingSealCanBeQueriedAndTheNextCommitCanPublishDuringFlush) {
+    using namespace std::chrono_literals;
+    auto space = Space::create_unit(folder, settings());
+    space.record_boot();
+    space.prepare_through(m::SegmentNumber::at(4));
+    const auto first = m::SegmentNumber::first();
+    g::HeapLock::Name name;
+    g::Writer<Space> writer(space, name, settings().capacity);
+    auto tx = writer.begin();
+    tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+    const auto end = tx.mark().next_free();
+    tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+    tx.publish();
+    const auto generation = writer.latest().generation();
+
+    std::promise<void> entered;
+    std::promise<void> resume;
+    auto entered_future = entered.get_future();
+    auto resume_future = resume.get_future();
+    auto sealer = std::async(std::launch::async, [&] {
+        const std::function<void()> pause = [&] {
+            entered.set_value();
+            if (resume_future.wait_for(15s) != std::future_status::ready) {
+                throw std::runtime_error("seal test did not release the worker");
+            }
+        };
+        struct PauseFlush {
+            ~PauseFlush() {
+                ObservedMapping::before_durable = nullptr;
+            }
+        } reset;
+        ObservedMapping::before_durable = &pause;
+        return space.seal_next();
+    });
+    if (entered_future.wait_for(10s) != std::future_status::ready) {
+        resume.set_value();
+        FAIL() << "seal worker did not reach its flush";
+    }
+    auto next = std::async(std::launch::async, [&] {
+        const auto repeat = space.seal_segment(first, g::GenerationNumber::first(), end);
+        EXPECT_EQ(repeat.sealed_by(), generation);
+        EXPECT_EQ(space.sealed_by(first), generation);
+        auto following = writer.begin();
+        following.allocate(b::ByteCount::bytes(32), b::Alignment::word());
+        following.publish();
+        return writer.latest().generation();
+    });
+    const auto progress = next.wait_for(10s);
+    resume.set_value();
+    EXPECT_EQ(progress, std::future_status::ready);
+    EXPECT_EQ(next.get(), generation.next());
+    const auto result = sealer.get();
+    ASSERT_EQ(result.progress, m::SealProgress::completed);
+    ASSERT_TRUE(result.durable_seal);
+    EXPECT_EQ(result.durable_seal->generation, generation);
 }
 } // namespace

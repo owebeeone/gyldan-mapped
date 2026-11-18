@@ -557,17 +557,18 @@ Mapped accepts the resulting operation authority; it never takes that lock
 or the writer lock itself (MAP-6). It is independent of the writer lock, so a
 slow sync does not prevent a new transaction in the next segment. The lock
 is released by process death and makes retry ownership explicit. It is the
-same per-unit **seal-job/maintenance lease** used to exclude sealing during
-rebuild, independent copy and activation; separate names for these purposes
-must not accidentally create independent locks.
+same per-unit **seal-job lease** that rebuild or replacement must acquire to
+exclude sealing. Catalog names the maintenance lock separately. Holding
+maintenance alone does not exclude a worker.
 
 The shared scheduler's acquisition hierarchy is explicit:
 
 1. A maintenance operation acquires every affected unit's writer lock in
    sorted logical unit-identity order.
-2. It then attempts those units' seal-job/maintenance leases in that same
-   order. Every attempt is nonwaiting. On any busy result it releases every
-   acquired lease and writer lock before changing a file or control state.
+2. It then attempts the required maintenance and seal-job locks. When a
+   lock is needed for several units, it uses the same unit order. Every
+   attempt is nonwaiting. On any busy result it releases every acquired
+   lease and writer lock before changing a file or control state.
 3. Only with the complete set held may it revalidate identities and change
    headers, perform copy/rebuild replacement or activate a new incarnation.
 4. Release maintenance leases before writer locks. The scheduler acquires
@@ -578,6 +579,16 @@ Consequently a paused sealer cannot write a header concurrently with replacing
 that file, and an ordinary writer can continue in prepared mutable segments
 while the sealer syncs frozen ones. This protocol does not add a second OS
 lock primitive or permit a retry loop to wait while retaining a partial set.
+
+Within a Mapped context, each segment's seal mutex protects its pending request,
+durable seal, committed certificate origins and job phase. When an operation
+also needs the context's cold mutex, it takes the cold mutex first. A worker
+claims the job and copies its inputs while holding both, then releases both
+before opening, flushing or protecting the file. It records the result under
+the segment mutex alone. Fast address lookups continue to use published
+atomics. An explicit request records a new pending seal only after mapping
+protection succeeds, so a protection exception can be retried. A repeated
+request for the same extent returns the recorded generation.
 
 The worker prevalidates identity again after receiving ownership. It never seals
 a stale file incarnation discovered before a rebuild. A partial seal write or

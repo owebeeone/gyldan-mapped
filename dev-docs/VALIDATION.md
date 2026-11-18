@@ -1,5 +1,38 @@
 # Mapped validation
 
+## Seal synchronization regression, 18 November 2026
+
+This follow-up addresses R1-002, R1-008 and R2-005 from the workspace
+[Round 2 review](../../dev-docs/ROUND2.md). The focused checks cover an explicit
+seal retry after failed mapping protection, duplicate requests reporting the
+original generation before and after completion, and publication while the
+sealer is paused before a body flush. The native process harness holds the
+Catalog seal-job lock in one process while a second observes a busy seal lease
+and commits under writer authority. A fresh process takes both locks and
+verifies the committed value and seal.
+
+The local Windows 11 NTFS MSVC 19.44 Debug suite passed all 83 checks. GCI source
+`491f10346230e9ccb7b940b5721bfe120ed94ed6a88326cadeebd302454d2a96`
+bundles the Mapped changes with committed dependencies. Both configurations
+passed all 83 checks on Windows with MSVC 19.44 (NTFS and ReFS), WSL with GCC
+and Clang, and macOS with Apple Clang (ARM64 and Rosetta x86-64).
+
+The Windows MSVC 19.33 NTFS and ReFS profiles passed all 83 checks in Debug.
+Release passed the individual seal tests and the new seal contention case.
+The existing concurrent-creation case then failed in both profiles, including
+retries on the same binaries. A separate NTFS run reproduced that failure
+with the pre-fix Mapped source at
+`bacec82cf72eb2e3b1d8732bf5fb5b08d7f8cbca` and the same compiler and dependencies.
+The older compiler's Release suites therefore remain incomplete.
+
+The Pi GCC 14.2 Debug run passed 82 of 83 checks, including the native process
+harness. The source consumer timed out during concurrent compiler workloads.
+The separate Release attempt reached its controller time limit while compiling
+under the shared compiler lock. It produced no Release test result.
+The raw GCI reports are under
+`build/seal-race/gci-reports/20261118-224438-akdslm94/`. The separate Windows
+retry and baseline logs are in `build/seal-race/`.
+
 ## Current Shared-handoff provider evidence
 
 Audit updated 18 November 2026. The archived standalone Mapped suite passed

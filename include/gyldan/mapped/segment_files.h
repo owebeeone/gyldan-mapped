@@ -63,14 +63,16 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         std::atomic<bool> immutable{false};
         std::atomic<bool> logically_sealed{false};
         std::atomic<std::uint64_t> sealed_generation{0};
-        std::atomic<JobPhase> job{JobPhase::none};
+        // If both locks are needed, acquire context::cold first. The seal
+        // worker releases this mutex before operating on files or mappings.
+        mutable std::mutex seal_mutex;
+        JobPhase job = JobPhase::none;
         std::optional<SealRecord> seal;
         std::optional<SealRecord> pending;
         std::optional<CheckpointOrigin> opened_origin;
         std::optional<CheckpointOrigin> sealing_origin;
         std::optional<CheckpointOrigin> pending_opened_origin;
         std::optional<CheckpointOrigin> pending_sealing_origin;
-        std::mutex job_mutex;
         generations::AllocationIndex allocations;
 
         Segment(context *state, File opened, Mapping mapped, catalog::CommonHeader header,
@@ -93,6 +95,11 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             if (admitted.load(std::memory_order_relaxed)) {
                 Registry::remove(registration);
             }
+        }
+
+        bool has_seal() const {
+            std::lock_guard guard(seal_mutex);
+            return seal.has_value();
         }
     };
 
@@ -398,7 +405,10 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             existing->mapping.emplace(std::move(mapping));
             existing->physically_mapped.store(true, std::memory_order_release);
             existing->registration.base = existing->mapping->base();
-            existing->seal = kind.seal;
+            {
+                std::lock_guard seal_guard(existing->seal_mutex);
+                existing->seal = kind.seal;
+            }
             if (kind.seal) {
                 existing->sealed_generation.store(detail::raw(kind.seal->generation),
                                                   std::memory_order_release);
@@ -429,8 +439,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                                         base::ByteCount::bytes(detail::seal_bytes)),
                       SegmentSize::of(base::ByteCount::bytes(segment.registration.capacity)));
         if (fresh_seal) {
-            segment.seal = fresh_seal;
             segment.mapping->make_read_only();
+            std::lock_guard seal_guard(segment.seal_mutex);
+            segment.seal = fresh_seal;
             segment.immutable.store(true, std::memory_order_release);
             segment.logically_sealed.store(true, std::memory_order_release);
             segment.sealed_generation.store(detail::raw(fresh_seal->generation),
@@ -438,12 +449,17 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             segment.registration.end.store(detail::raw(fresh_seal->used_end),
                                            std::memory_order_release);
         }
-        if (segment.seal) {
-            const auto count = detail::raw(segment.seal->used_end) - detail::first_object;
+        std::optional<SealRecord> seal;
+        {
+            std::lock_guard seal_guard(segment.seal_mutex);
+            seal = segment.seal;
+        }
+        if (seal) {
+            const auto count = detail::raw(seal->used_end) - detail::first_object;
             auto bytes = base::ByteView(reinterpret_cast<const std::uint8_t *>(
                                             segment.mapping->base() + detail::first_object),
                                         static_cast<std::size_t>(count));
-            if (base::Crc32c::of(bytes) != segment.seal->checksum) {
+            if (base::Crc32c::of(bytes) != seal->checksum) {
                 throw DatabaseRefused(Refusal::damaged, segment.registration.number);
             }
         }
@@ -1086,7 +1102,11 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             }
             segment->pending_opened_origin.reset();
             segment->pending_sealing_origin = origin;
-            auto opened = segment->opened_origin;
+            std::optional<CheckpointOrigin> opened;
+            {
+                std::lock_guard seal_guard(segment->seal_mutex);
+                opened = segment->opened_origin;
+            }
             if (!opened) {
                 const auto bytes = segment->file.read(
                     segment->layout.kind.from + base::ByteCount::bytes(provisional_origin_offset),
@@ -1135,17 +1155,18 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 detail::raw(extent.used_end) > segment->registration.capacity) {
                 throw DatabaseRefused(Refusal::damaged, extent.segment);
             }
+            std::lock_guard seal_guard(segment->seal_mutex);
             if (segment->immutable.load(std::memory_order_acquire)) {
                 continue;
             }
-            segment->pending = SealRecord{extent.used_end, base::Crc32c::of({}), generation};
-            segment->sealed_generation.store(detail::raw(generation), std::memory_order_release);
             s->preparing = true;
             segment->mapping->make_read_only();
+            segment->pending = SealRecord{extent.used_end, base::Crc32c::of({}), generation};
+            segment->sealed_generation.store(detail::raw(generation), std::memory_order_release);
             segment->registration.end.store(detail::raw(extent.used_end),
                                             std::memory_order_release);
             segment->immutable.store(true, std::memory_order_release);
-            segment->job.store(JobPhase::prepared, std::memory_order_release);
+            segment->job = JobPhase::prepared;
             s->prepared.push_back(segment);
         }
         // Visible frontier changes only after successful publication.
@@ -1154,6 +1175,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
 
     static void publication_succeeded(context *s) noexcept {
         for (auto *segment : s->prepared_origins) {
+            std::lock_guard seal_guard(segment->seal_mutex);
             segment->opened_origin = std::move(segment->pending_opened_origin);
             segment->sealing_origin = std::move(segment->pending_sealing_origin);
         }
@@ -1162,8 +1184,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         s->pending_head.reset();
         s->staged_anchor.reset();
         for (auto *segment : s->prepared) {
+            std::lock_guard seal_guard(segment->seal_mutex);
             segment->logically_sealed.store(true, std::memory_order_release);
-            segment->job.store(JobPhase::queued, std::memory_order_release);
+            segment->job = JobPhase::queued;
         }
         s->prepared.clear();
         s->preparing = false;
@@ -1199,6 +1222,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         static_cast<void>(view(number));
         std::lock_guard guard(s->cold);
         auto *segment = s->slots[detail::raw(number)].load(std::memory_order_acquire);
+        std::lock_guard seal_guard(segment->seal_mutex);
         if (detail::raw(used_end) < detail::first_object ||
             detail::raw(used_end) > segment->registration.capacity) {
             throw DatabaseRefused(Refusal::damaged, number);
@@ -1208,17 +1232,18 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             throw DatabaseRefused(Refusal::damaged, number);
         }
         if (!segment->pending && !segment->seal) {
+            segment->mapping->make_read_only();
             segment->pending = SealRecord{used_end, base::Crc32c::of({}), generation};
             segment->sealed_generation.store(detail::raw(generation), std::memory_order_release);
-            segment->mapping->make_read_only();
             segment->registration.end.store(detail::raw(used_end), std::memory_order_release);
             segment->immutable.store(true, std::memory_order_release);
             segment->logically_sealed.store(true, std::memory_order_release);
-            segment->job.store(JobPhase::queued, std::memory_order_release);
+            segment->job = JobPhase::queued;
         }
+        const auto &record = segment->seal ? *segment->seal : *segment->pending;
         return generations::SegmentView::bounded(segment->mapping->base(), used_end)
             .metadata(number, s->spec.tier, s->spec.capacity, generations::Sealing::sealed,
-                      generation);
+                      record.generation);
     }
 
     std::optional<GenerationNumber> sealed_by(SegmentNumber number) const {
@@ -1233,7 +1258,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (seal) {
             return seal->generation;
         }
-        if (segment.pending && segment.job.load(std::memory_order_acquire) >= JobPhase::queued) {
+        std::lock_guard seal_guard(segment.seal_mutex);
+        if (segment.pending && segment.job >= JobPhase::queued) {
             return segment.pending->generation;
         }
         return {};
@@ -1291,28 +1317,36 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         }
         Segment *selected = nullptr;
         bool guard_only = false;
+        std::optional<SealRecord> request;
+        std::optional<SealRecord> durable;
+        std::optional<CheckpointOrigin> opened_origin;
+        std::optional<CheckpointOrigin> sealing_origin;
         {
             std::lock_guard guard(s->cold);
             for (const auto &segment : s->owned) {
-                auto expected = JobPhase::queued;
-                if (segment->job.compare_exchange_strong(expected, JobPhase::working,
-                                                         std::memory_order_acq_rel)) {
-                    selected = segment.get();
-                    break;
+                std::lock_guard seal_guard(segment->seal_mutex);
+                if (segment->job != JobPhase::queued &&
+                    segment->job != JobPhase::protection_failed) {
+                    continue;
                 }
-                expected = JobPhase::protection_failed;
-                if (segment->job.compare_exchange_strong(expected, JobPhase::working,
-                                                         std::memory_order_acq_rel)) {
-                    selected = segment.get();
-                    guard_only = true;
-                    break;
-                }
+                guard_only = segment->job == JobPhase::protection_failed;
+                request = segment->pending;
+                durable = segment->seal;
+                opened_origin = segment->opened_origin;
+                sealing_origin = segment->sealing_origin;
+                segment->job = JobPhase::working;
+                selected = segment.get();
+                break;
             }
         }
         if (!selected) {
             return {SealProgress::idle, {}, {}};
         }
-        std::lock_guard job(selected->job_mutex);
+        const auto complete = [&](JobPhase phase, const std::optional<SealRecord> &record) {
+            std::lock_guard seal_guard(selected->seal_mutex);
+            selected->seal = record;
+            selected->job = phase;
+        };
         try {
             // Fresh handles make failures retryable without bypassing Files'
             // poisoned-sync rule. Identity is checked before every write.
@@ -1325,15 +1359,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 throw DatabaseRefused(Refusal::damaged, selected->registration.number);
             }
             if (guard_only) {
-                try {
-                    file.make_read_only();
-                } catch (...) {
-                    selected->job.store(JobPhase::protection_failed, std::memory_order_release);
-                    return {SealProgress::protection_failed, selected->registration.number,
-                            std::current_exception(), selected->seal};
-                }
-                selected->job.store(JobPhase::durable, std::memory_order_release);
-                return {SealProgress::completed, selected->registration.number, {}, selected->seal};
+                file.make_read_only();
+                complete(JobPhase::durable, durable);
+                return {SealProgress::completed, selected->registration.number, {}, durable};
             }
             auto mapping = Mapping::map(file, base::Alignment::bytes(detail::slice_bytes),
                                         files::MappingAccess::read_only);
@@ -1342,6 +1370,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 File &file;
                 Mapping &mapping;
                 Segment &segment;
+                const std::optional<CheckpointOrigin> &opened_origin;
+                const std::optional<CheckpointOrigin> &sealing_origin;
 
                 void make_read_only() {
                     mapping.make_read_only();
@@ -1359,7 +1389,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
 
                 void write_seal(base::ByteOffset at, base::ByteView bytes) {
                     file.write_at(at, bytes);
-                    if (segment.opened_origin && segment.sealing_origin) {
+                    if (opened_origin && sealing_origin) {
                         const auto capacity =
                             SegmentSize::of(base::ByteCount::bytes(segment.registration.capacity));
                         const auto seal = read_seal(bytes, capacity);
@@ -1374,8 +1404,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                                 .tier,
                             capacity,
                             *seal,
-                            *segment.opened_origin,
-                            *segment.sealing_origin};
+                            *opened_origin,
+                            *sealing_origin};
                         file.write_at(segment.layout.kind.from +
                                           base::ByteCount::bytes(segment_certificate_offset),
                                       encode_certificate(certificate));
@@ -1389,24 +1419,20 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 void protect_file() {
                     file.make_read_only();
                 }
-            } image{file, mapping, *selected};
+            } image{file, mapping, *selected, opened_origin, sealing_origin};
 
-            auto result = finish_seal(image, selected->registration.number,
-                                      selected->layout.kind.from +
-                                          base::ByteCount::bytes(detail::seal_offset),
-                                      *selected->pending);
-            selected->seal = result.durable_seal;
-            selected->job.store(result.progress == SealProgress::completed
-                                    ? JobPhase::durable
-                                    : JobPhase::protection_failed,
-                                std::memory_order_release);
+            auto result = finish_seal(
+                image, selected->registration.number,
+                selected->layout.kind.from + base::ByteCount::bytes(detail::seal_offset), *request);
+            complete(result.progress == SealProgress::completed ? JobPhase::durable
+                                                                : JobPhase::protection_failed,
+                     result.durable_seal);
             return result;
         } catch (...) {
-            selected->job.store(guard_only ? JobPhase::protection_failed : JobPhase::queued,
-                                std::memory_order_release);
+            complete(guard_only ? JobPhase::protection_failed : JobPhase::queued, durable);
             if (guard_only) {
                 return {SealProgress::protection_failed, selected->registration.number,
-                        std::current_exception(), selected->seal};
+                        std::current_exception(), durable};
             }
             throw;
         }
@@ -1423,6 +1449,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                                              base::ByteCount::bytes(detail::seal_bytes)),
                           s->spec.capacity);
             if (seal || segment->registration.number < frontier.segment()) {
+                std::lock_guard seal_guard(segment->seal_mutex);
                 if (segment->mapping) {
                     segment->mapping->make_read_only();
                 }
@@ -1715,7 +1742,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 if (!segment->mapping) {
                     auto &attached = attach_locked(s, segment->registration.number);
                     admit(attached);
-                } else if (segment->seal && !segment->admitted.load(std::memory_order_acquire)) {
+                } else if (segment->has_seal() &&
+                           !segment->admitted.load(std::memory_order_acquire)) {
                     admit(*segment);
                 }
             }
@@ -1736,7 +1764,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         const auto lineage = detail::encode_lineage(token.lineage_, token.identity());
         const auto head = detail::encode_head(token.head_, token.identity().file);
         for (const auto &segment : s->owned) {
-            if (segment->seal && segment->admitted.load(std::memory_order_acquire)) {
+            const auto sealed = segment->has_seal();
+            if (sealed && segment->admitted.load(std::memory_order_acquire)) {
                 GYLDAN_LOG_DEBUG(s->logger, "mapped.durability_skipped", "file",
                                  files::diagnostic_path(segment->name.native()), "reason",
                                  "sealed_body_admitted", "sealed", true, "admitted", true);
@@ -1748,8 +1777,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             if (segment->mapping) {
                 GYLDAN_LOG_DEBUG(s->logger, "mapped.durability_requested", "file",
                                  files::diagnostic_path(segment->name.native()), "reason",
-                                 "activation_unsealed_body", "sealed", segment->seal.has_value(),
-                                 "admitted", segment->admitted.load(std::memory_order_acquire));
+                                 "activation_unsealed_body", "sealed", sealed, "admitted",
+                                 segment->admitted.load(std::memory_order_acquire));
                 segment->mapping->make_durable(base::ByteOffset::zero(),
                                                segment->mapping->length());
             }

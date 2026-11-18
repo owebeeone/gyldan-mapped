@@ -215,7 +215,7 @@ template <class Traits = MappedTraits<>> class PhysicalRecovery {
         token.candidate_durable_ = false;
         auto *candidate = token.candidate_.context_handle();
         for (const auto &segment : candidate->owned) {
-            if (segment->seal && segment->admitted.load(std::memory_order_acquire)) {
+            if (segment->has_seal() && segment->admitted.load(std::memory_order_acquire)) {
                 continue;
             }
             if (segment->mapping) {
