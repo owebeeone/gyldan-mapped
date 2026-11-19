@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <gyldan/mapped/mapped.h>
 #include <filesystem>
+#include <functional>
 #include <future>
 namespace m = gyldan::mapped;
 namespace f = gyldan::files;
@@ -26,6 +27,16 @@ struct ObservedFile : f::DiskFolders::folder::file {
     inline static std::atomic<unsigned> writes{0};
     inline static std::atomic<bool> fail_sync{false};
     inline static std::atomic<unsigned> syncs{0};
+    inline static thread_local const std::function<void(const ObservedFile &)> *after_length =
+        nullptr;
+
+    auto length() const {
+        const auto size = Base::length();
+        if (after_length) {
+            (*after_length)(*this);
+        }
+        return size;
+    }
 
     auto sync() {
         ++syncs;
@@ -109,6 +120,7 @@ struct ObservedFolder : f::DiskFolders::folder {
 
     inline static bool fail_after_prepare = false;
     inline static bool fail_remove = false;
+    inline static thread_local const f::FileName *protected_file = nullptr;
 
     template <class Prepare> auto create(const f::FileName &name, Prepare &&prepare) {
         return Base::create(name, [&](auto &file) {
@@ -124,6 +136,12 @@ struct ObservedFolder : f::DiskFolders::folder {
     }
 
     file open(const f::FileName &name, f::OpenOptions options = {}) {
+        if (options.access == f::FileAccess::read_write && protected_file &&
+            name == *protected_file) {
+            throw f::IoError(f::IoFault::open_file,
+                             std::make_error_code(std::errc::permission_denied),
+                             f::IoSubject::file(name.native()));
+        }
         return file(Base::open(name, options));
     }
 
@@ -167,10 +185,12 @@ class MappedFailures : public ::testing::Test {
     void TearDown() override {
         ObservedFile::fail_guard = false;
         ObservedFile::fail_sync = false;
+        ObservedFile::after_length = nullptr;
         ObservedMapping::fail = false;
         ObservedMapping::fail_protection = false;
         ObservedFolder::fail_after_prepare = false;
         ObservedFolder::fail_remove = false;
+        ObservedFolder::protected_file = nullptr;
         for (const auto &name : folder.entries()) {
             folder.remove(name);
         }
@@ -359,6 +379,51 @@ TEST_F(MappedFailures, ExplicitSealRetriesProtectionAndKeepsTheRecordedGeneratio
     auto reader = Space::open(folder, settings());
     EXPECT_EQ(reader.sealed_by(first), generation);
     EXPECT_EQ(reader.view(first).end(), end);
+}
+
+TEST_F(MappedFailures, WriterOpensWhileHistoricalSealFinishes) {
+    const auto spec = settings();
+    auto space = Space::create_unit(folder, spec);
+    space.record_boot();
+    space.prepare_through(m::SegmentNumber::at(2));
+    const auto first = m::SegmentNumber::first();
+    g::HeapLock::Name name;
+    {
+        g::Writer<Space> writer(space, name, spec.capacity);
+        auto tx = writer.begin();
+        tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+        tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+        tx.publish();
+    }
+    ASSERT_EQ(space.check_seal(first), m::SealCheck::not_sealed);
+
+    c::Catalog<c::CatalogTraits<ObservedFolder>> catalog(folder, m::kind_readers());
+    const auto inventory = catalog.scan();
+    const auto *database = inventory.database(spec.naming.handle.database);
+    ASSERT_NE(database, nullptr);
+    const auto historical = std::ranges::find_if(database->files(), [](const auto &item) {
+        return item.header.coordinates.segment_number() == c::SegmentNumber::of(1);
+    });
+    ASSERT_NE(historical, database->files().end());
+
+    // A separate writer context has already read the unsealed header when the
+    // worker completes. Model permission enforcement even on privileged hosts.
+    const std::function<void(const ObservedFile &)> finish_seal = [&](const auto &inspected) {
+        if (inspected.physical() == historical->physical) {
+            ObservedFile::after_length = nullptr;
+            EXPECT_EQ(space.seal_next().progress, m::SealProgress::completed);
+            ObservedFolder::protected_file = &historical->name;
+        }
+    };
+    g::HeapLock authority(name);
+    ObservedFile::after_length = &finish_seal;
+    auto reopened = Space::open(folder, spec, m::Access::writer);
+    ASSERT_EQ(ObservedFile::after_length, nullptr);
+    EXPECT_EQ(reopened.check_seal(first), m::SealCheck::matches);
+    g::Writer<Space, g::HeapLock> writer(reopened, authority, spec.capacity);
+    auto tx = writer.begin();
+    tx.allocate(b::ByteCount::bytes(32), b::Alignment::word());
+    EXPECT_EQ(tx.publish(), g::GenerationNumber::first().next().next());
 }
 
 TEST_F(MappedFailures, PendingSealCanBeQueriedAndTheNextCommitCanPublishDuringFlush) {

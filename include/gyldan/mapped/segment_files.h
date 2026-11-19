@@ -604,6 +604,13 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (access != Access::rebuilding) {
             check_current(s.get());
         }
+        SegmentFiles result(s);
+        std::optional<AllocationMark> writer_mark;
+        if (access == Access::writer && result.trust() == Trust::trusted) {
+            // Observe the published boundary under writer authority before
+            // attachment. A seal worker can protect any older segment.
+            writer_mark = generations::Snapshot<SegmentFiles>::latest(result).allocation_mark();
+        }
         Catalog catalog(s->folder, kind_readers());
         auto inventory = catalog.scan();
         if (const auto *database = inventory.database(s->spec.naming.handle.database)) {
@@ -624,14 +631,10 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (access != Access::rebuilding) {
             check_current(s.get());
         }
-        SegmentFiles result(s);
-        if (result.trust() == Trust::trusted && access != Access::rebuilding) {
-            auto current = generations::Snapshot<SegmentFiles>::latest(result);
-            s->frontier.store(detail::raw(current.allocation_mark().segment()),
-                              std::memory_order_release);
-            if (access == Access::writer) {
-                result.refresh_seals(current.allocation_mark());
-            }
+        if (writer_mark) {
+            result.refresh_seals(*writer_mark);
+        } else if (access == Access::reader && result.trust() == Trust::trusted) {
+            static_cast<void>(generations::Snapshot<SegmentFiles>::latest(result));
         }
         return result;
     }
