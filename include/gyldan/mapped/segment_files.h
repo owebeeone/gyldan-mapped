@@ -103,6 +103,91 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         }
     };
 
+    // Each segment number's attached segment and admitted base address, held in leaves of
+    // 256 numbers. A leaf is created on first use and freed with the table. Lookups take no
+    // lock and allocate nothing; a number without a leaf has neither entry.
+    class SlotTable {
+        static constexpr std::size_t numbers =
+            std::size_t{std::numeric_limits<std::uint16_t>::max()} + 1;
+        static constexpr std::size_t leaf_numbers = 256;
+        static_assert(numbers % leaf_numbers == 0);
+
+        struct Entry {
+            std::atomic<Segment *> segment{nullptr};
+            std::atomic<std::byte *> base{nullptr};
+        };
+
+        using Leaf = std::array<Entry, leaf_numbers>;
+
+        std::array<std::atomic<Leaf *>, numbers / leaf_numbers> leaves_{};
+
+        Entry *find(SegmentNumber number) const noexcept {
+            auto *leaf =
+                leaves_[detail::raw(number) / leaf_numbers].load(std::memory_order_acquire);
+            return leaf ? &(*leaf)[detail::raw(number) % leaf_numbers] : nullptr;
+        }
+
+        // A losing creator frees its own leaf and uses the winner's.
+        Entry &entry(SegmentNumber number) {
+            auto &owner = leaves_[detail::raw(number) / leaf_numbers];
+            auto *leaf = owner.load(std::memory_order_acquire);
+            if (!leaf) {
+                auto created = std::make_unique<Leaf>();
+                if (owner.compare_exchange_strong(leaf, created.get(), std::memory_order_acq_rel,
+                                                  std::memory_order_acquire)) {
+                    leaf = created.release();
+                }
+            }
+            return (*leaf)[detail::raw(number) % leaf_numbers];
+        }
+
+      public:
+        SlotTable() = default;
+        SlotTable(const SlotTable &) = delete;
+        SlotTable &operator=(const SlotTable &) = delete;
+
+        ~SlotTable() {
+            for (auto &leaf : leaves_) {
+                delete leaf.load(std::memory_order_relaxed);
+            }
+        }
+
+        // Creates the leaf holding `number` before a caller changes anything else, so its
+        // later stores for that number allocate nothing and cannot fail.
+        void reserve(SegmentNumber number) {
+            static_cast<void>(entry(number));
+        }
+
+        Segment *segment(SegmentNumber number) const noexcept {
+            const auto *found = find(number);
+            return found ? found->segment.load(std::memory_order_acquire) : nullptr;
+        }
+
+        std::byte *base(SegmentNumber number) const noexcept {
+            const auto *found = find(number);
+            return found ? found->base.load(std::memory_order_acquire) : nullptr;
+        }
+
+        void set_segment(SegmentNumber number, Segment *segment) {
+            entry(number).segment.store(segment, std::memory_order_release);
+        }
+
+        void set_base(SegmentNumber number, std::byte *base) {
+            entry(number).base.store(base, std::memory_order_release);
+        }
+
+        Segment *take_segment(SegmentNumber number) noexcept {
+            auto *found = find(number);
+            return found ? found->segment.exchange(nullptr, std::memory_order_acq_rel) : nullptr;
+        }
+
+        void clear_base(SegmentNumber number) noexcept {
+            if (auto *found = find(number)) {
+                found->base.store(nullptr, std::memory_order_release);
+            }
+        }
+    };
+
   public:
     struct context {
         generations::SpaceIdentity identity = generations::SpaceIdentity::fresh();
@@ -112,8 +197,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         Access access;
         typename Traits::boot boot;
         typename Traits::uuids uuids;
-        std::array<std::atomic<Segment *>, 65536> slots{};
-        std::array<std::atomic<std::byte *>, 65536> bases{};
+        SlotTable slots;
         std::vector<std::unique_ptr<Segment>> owned;
         std::mutex cold;
         std::optional<catalog::CommonHeader> root_common;
@@ -144,6 +228,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 typename Traits::uuids ids)
             : folder(std::move(source)), spec(std::move(settings)), access(mode),
               boot(std::move(boots)), uuids(std::move(ids)) {
+            // The leaf of the control number and the first 255 segments comes with the context.
+            slots.reserve(SegmentNumber::control());
             folder = files::described_folder(
                 std::move(folder), [unit = spec.naming.handle.unit](log::RecordBuilder &entry) {
                     entry.add("handle", unit.uuid().text());
@@ -205,9 +291,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         base::Bytes kind;
     };
 
-    static void refresh_bindings(context *s) {
-        Catalog catalog(s->folder, kind_readers());
-        const auto inventory = catalog.scan();
+    static std::map<std::uint16_t, FileBinding>
+    build_bindings(context *s, const catalog::Inventory &inventory) {
         std::map<std::uint16_t, FileBinding> bindings;
         if (const auto *database = inventory.database(s->spec.naming.handle.database)) {
             for (const auto &item : database->files()) {
@@ -235,7 +320,12 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                                           FileBinding{item.name, item.physical, item.header.file});
             }
         }
-        s->bindings = std::move(bindings);
+        return bindings;
+    }
+
+    static void refresh_bindings(context *s) {
+        Catalog catalog(s->folder, kind_readers());
+        s->bindings = build_bindings(s, catalog.scan());
     }
 
     static files::FileName existing_name(context *s, bool root, SegmentNumber number) {
@@ -357,16 +447,60 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         s->root_registration->capacity = detail::raw(Mapping::unit());
         s->root_registration->end.store(detail::raw(Mapping::unit()), std::memory_order_relaxed);
         Registry::install(*s->root_registration);
-        s->bases[0].store(s->root_mapping->base(), std::memory_order_release);
+        s->slots.set_base(SegmentNumber::control(), s->root_mapping->base());
     }
 
     static Segment &attach_locked(context *s, SegmentNumber number) {
-        auto *existing = s->slots[detail::raw(number)].load(std::memory_order_acquire);
+        auto *existing = s->slots.segment(number);
         if (existing && existing->mapping) {
             return *existing;
         }
         auto name = existing_name(s, false, number);
         auto inspected = s->folder.open(name, {files::FileAccess::read_only});
+        return attach_opened(s, number, existing, std::move(name), std::move(inspected));
+    }
+
+    // Attaches a segment listed by the inventory that `open` scanned. The first attachment
+    // that would refresh the bindings builds them from that inventory instead of scanning
+    // again. A listed name that has gone, or that now leads to another physical file, falls
+    // back to the full refresh that every other attachment performs.
+    static Segment &attach_listed(context *s, SegmentNumber number,
+                                  const catalog::Inventory &inventory, bool &bound) {
+        auto *existing = s->slots.segment(number);
+        if (existing && existing->mapping) {
+            return *existing;
+        }
+        if (!bound) {
+            s->bindings = build_bindings(s, inventory);
+            bound = true;
+        }
+        if (const auto found = s->bindings.find(detail::raw(number)); found != s->bindings.end()) {
+            auto name = found->second.name;
+            if (auto inspected = open_bound(s, found->second)) {
+                return attach_opened(s, number, existing, std::move(name), std::move(*inspected));
+            }
+        }
+        return attach_locked(s, number);
+    }
+
+    // Opens a bound file for inspection when its name still leads to the bound physical file.
+    // Identity is checked before the header is read, so a name that now holds another file
+    // falls back to a fresh binding instead of being refused for that file's header.
+    static std::optional<File> open_bound(context *s, const FileBinding &binding) {
+        std::optional<File> inspected;
+        try {
+            inspected.emplace(s->folder.open(binding.name, {files::FileAccess::read_only}));
+        } catch (const files::NotFound &) {
+            return std::nullopt;
+        }
+        if (inspected->physical() != binding.physical) {
+            return std::nullopt;
+        }
+        return inspected;
+    }
+
+    static Segment &attach_opened(context *s, SegmentNumber number, Segment *existing,
+                                  files::FileName name, File inspected) {
         auto read = read_header(s, inspected, false, number);
         auto kind = read_segment_header(read.kind);
         if (kind.number != number) {
@@ -418,6 +552,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                                              std::memory_order_release);
             return *existing;
         }
+        s->slots.reserve(number);
         auto segment = std::make_unique<Segment>(
             s, std::move(file), std::move(mapping), std::move(read.common), read.layout,
             std::move(name), number, detail::raw(kind.capacity), kind.seal);
@@ -425,7 +560,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         segment->logically_sealed.store(immutable, std::memory_order_relaxed);
         auto *result = segment.get();
         s->owned.push_back(std::move(segment));
-        s->slots[detail::raw(number)].store(result, std::memory_order_release);
+        s->slots.set_segment(number, result);
         return *result;
     }
 
@@ -433,6 +568,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (segment.admitted.load(std::memory_order_acquire)) {
             return;
         }
+        auto *owner = static_cast<context *>(segment.registration.context);
+        owner->slots.reserve(segment.registration.number);
         auto fresh_seal =
             read_seal(segment.file.read(segment.layout.kind.from +
                                             base::ByteCount::bytes(detail::seal_offset),
@@ -465,9 +602,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         }
         Registry::install(segment.registration);
         segment.admitted.store(true, std::memory_order_release);
-        auto *owner = static_cast<context *>(segment.registration.context);
-        owner->bases[detail::raw(segment.registration.number)].store(segment.mapping->base(),
-                                                                     std::memory_order_release);
+        owner->slots.set_base(segment.registration.number, segment.mapping->base());
     }
 
     [[noreturn]] static void cleanup_created(context *s, const files::FileName &name,
@@ -612,7 +747,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             writer_mark = generations::Snapshot<SegmentFiles>::latest(result).allocation_mark();
         }
         Catalog catalog(s->folder, kind_readers());
-        auto inventory = catalog.scan();
+        const auto inventory = catalog.scan();
+        // The listed segments attach by the names this inventory observed, without a scan each.
+        bool bound = false;
         if (const auto *database = inventory.database(s->spec.naming.handle.database)) {
             for (const auto &item : database->files()) {
                 if (item.header.unit != s->spec.naming.handle.unit ||
@@ -624,8 +761,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 if (!number || detail::raw(*number) == 0 || detail::raw(*number) > 65535) {
                     throw DatabaseRefused(Refusal::wrong_number);
                 }
-                attach_locked(s.get(),
-                              SegmentNumber::at(static_cast<std::uint16_t>(detail::raw(*number))));
+                attach_listed(s.get(),
+                              SegmentNumber::at(static_cast<std::uint16_t>(detail::raw(*number))),
+                              inventory, bound);
             }
         }
         if (access != Access::rebuilding) {
@@ -808,7 +946,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (number == SegmentNumber::control()) {
             return MappingState::mapped;
         }
-        auto *segment = state_->slots[detail::raw(number)].load(std::memory_order_acquire);
+        auto *segment = state_->slots.segment(number);
         return segment && segment->physically_mapped.load(std::memory_order_acquire)
                    ? MappingState::mapped
                    : MappingState::not_mapped;
@@ -824,7 +962,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (s->control_only) {
             throw DatabaseRefused(Refusal::control_only, number);
         }
-        auto *segment = s->slots[detail::raw(number)].load(std::memory_order_acquire);
+        auto *segment = s->slots.segment(number);
         if (!segment || !segment->admitted.load(std::memory_order_acquire)) {
             std::lock_guard guard(s->cold);
             try {
@@ -861,7 +999,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     }
 
     static std::byte *address(context *s, SegmentNumber number, base::ByteOffset offset) {
-        auto *base = s->bases[detail::raw(number)].load(std::memory_order_acquire);
+        auto *base = s->slots.base(number);
         if (!base) {
             base = view(s, number).base();
         }
@@ -892,11 +1030,11 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             throw DatabaseRefused(Refusal::activation_changed);
         }
         std::lock_guard guard(s->cold);
-        auto *segment = s->slots[detail::raw(number)].load(std::memory_order_acquire);
+        auto *segment = s->slots.segment(number);
         if (!segment || !segment->mapping) {
             return;
         }
-        s->bases[detail::raw(number)].store(nullptr, std::memory_order_release);
+        s->slots.clear_base(number);
         if (segment->admitted.exchange(false, std::memory_order_acq_rel)) {
             Registry::remove(segment->registration);
         }
@@ -948,7 +1086,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             throw generations::SegmentRefused(generations::SegmentRefusal::number_taken);
         }
         std::lock_guard guard(s->cold);
-        if (s->slots[detail::raw(number)].load(std::memory_order_acquire)) {
+        if (s->slots.segment(number)) {
             auto &existing = attach_locked(s, number);
             admit(existing);
             return;
@@ -971,8 +1109,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             if (created.outcome != files::Creation::created) {
                 std::rethrow_exception(primary);
             }
-            auto *attached =
-                s->slots[detail::raw(number)].exchange(nullptr, std::memory_order_acq_rel);
+            auto *attached = s->slots.take_segment(number);
             if (attached) {
                 std::erase_if(s->owned, [&](const auto &owned) { return owned.get() == attached; });
             }
@@ -986,7 +1123,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (configured != s->spec.capacity) {
             throw generations::SegmentRefused(generations::SegmentRefusal::invalid_size);
         }
-        auto *segment = s->slots[detail::raw(number)].load(std::memory_order_acquire);
+        auto *segment = s->slots.segment(number);
         if (segment) {
             throw generations::SegmentRefused(generations::SegmentRefusal::number_taken);
         }
@@ -1003,7 +1140,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (s->activation_prepared) {
             throw DatabaseRefused(Refusal::activation_changed);
         }
-        if (s->slots[detail::raw(number)].load(std::memory_order_acquire) == nullptr) {
+        if (s->slots.segment(number) == nullptr) {
             return generations::SegmentView::unknown();
         }
         return view(s, number);
@@ -1049,7 +1186,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     static void register_allocation(context *s, SegmentNumber number, base::ByteOffset offset,
                                     base::ByteCount bytes,
                                     generations::AllocationMetadata *header) {
-        auto *segment = s->slots[detail::raw(number)].load(std::memory_order_acquire);
+        auto *segment = s->slots.segment(number);
         segment->allocations.insert(offset, bytes, header);
     }
 
@@ -1059,7 +1196,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             return nullptr;
         }
         auto segment_view = view(s, number);
-        auto *segment = s->slots[detail::raw(number)].load(std::memory_order_acquire);
+        auto *segment = s->slots.segment(number);
         return segment->allocations.find(segment_view, offset);
     }
 
@@ -1095,7 +1232,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         s->prepared_origins.clear();
         s->prepared_origins.reserve(retained.size());
         for (const auto extent : retained) {
-            auto *segment = s->slots[detail::raw(extent.segment)].load(std::memory_order_acquire);
+            auto *segment = s->slots.segment(extent.segment);
             if (!segment || detail::raw(extent.end) > segment->registration.capacity) {
                 throw DatabaseRefused(Refusal::damaged, extent.segment);
             }
@@ -1153,7 +1290,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         s->prepared.reserve(extents.size());
         s->prepared_frontier = frontier;
         for (auto extent : extents) {
-            auto *segment = s->slots[detail::raw(extent.segment)].load(std::memory_order_acquire);
+            auto *segment = s->slots.segment(extent.segment);
             if (!segment || detail::raw(extent.used_end) < detail::first_object ||
                 detail::raw(extent.used_end) > segment->registration.capacity) {
                 throw DatabaseRefused(Refusal::damaged, extent.segment);
@@ -1224,7 +1361,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         }
         static_cast<void>(view(number));
         std::lock_guard guard(s->cold);
-        auto *segment = s->slots[detail::raw(number)].load(std::memory_order_acquire);
+        auto *segment = s->slots.segment(number);
         std::lock_guard seal_guard(segment->seal_mutex);
         if (detail::raw(used_end) < detail::first_object ||
             detail::raw(used_end) > segment->registration.capacity) {

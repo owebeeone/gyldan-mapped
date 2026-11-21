@@ -168,8 +168,12 @@ generations before Catalog publishes the name. Data-segment kind version 1
 remains readable; new data segments use major version 2.
 
 The native address registry covers addresses below 2^48, one entry per 4 MiB
-slice, reserving 512 MiB through Files. Windows commits that table; Unix uses
-zero-backed sparse reservation. The normal single linked runtime shares one
+slice. A 64 KiB static top array names 64 KiB leaves of entries, each covering
+a 32 GiB window and reserved through Files when a registration first falls in
+that window; leaves are kept until the process exits and are not released at
+static destruction or module unload. Windows commits only the leaves in use;
+Unix uses zero-backed reservation. A process whose segments lie in one window
+uses 128 KiB. The normal single linked runtime shares one
 registry among all its mapped spaces. Independently loaded copies of the
 runtime require an explicit shared-registry ABI; that embedding is not supplied
 by this initial package.

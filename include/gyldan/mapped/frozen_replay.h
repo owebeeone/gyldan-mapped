@@ -134,15 +134,15 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
 
         void install_slot(Context *context, std::unique_ptr<Segment> segment) {
             auto *value = segment.get();
-            const auto index = detail::raw(value->registration.number);
+            const auto number = value->registration.number;
+            context->slots.reserve(number);
             context->owned.push_back(std::move(segment));
-            context->slots[index].store(value, std::memory_order_release);
-            context->bases[index].store(value->mapping->base(), std::memory_order_release);
+            context->slots.set_segment(number, value);
+            context->slots.set_base(number, value->mapping->base());
         }
 
         void ensure(Context *context, SegmentNumber number, const Space *cloned = nullptr) {
-            const auto index = detail::raw(number);
-            if (auto *existing = context->slots[index].load(std::memory_order_acquire)) {
+            if (auto *existing = context->slots.segment(number)) {
                 Space::admit(*existing);
                 return;
             }
@@ -158,8 +158,7 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
             }
             const auto found = known.find(number);
             const Segment *cloned_segment =
-                cloned ? cloned->context_handle()->slots[index].load(std::memory_order_acquire)
-                       : nullptr;
+                cloned ? cloned->context_handle()->slots.segment(number) : nullptr;
             auto common = cloned_segment         ? cloned_segment->common
                           : found == known.end() ? Space::header(context, false, number)
                                                  : found->second.header;
@@ -319,7 +318,7 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
             registration.capacity = detail::raw(Mapping::unit());
             registration.end.store(detail::raw(Mapping::unit()), std::memory_order_relaxed);
             Registry::install(registration);
-            context->bases[0].store(registration.base, std::memory_order_release);
+            context->slots.set_base(SegmentNumber::control(), registration.base);
             const auto weak = this->weak_from_this();
             auto *pointer = context.get();
             context->recovery_prepare = [weak, pointer](SegmentNumber number) {
@@ -389,8 +388,7 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
                     throw DatabaseRefused(Refusal::damaged, number);
                 }
                 auto pin = retained(context, certificate);
-                auto *replayed =
-                    context->slots[detail::raw(number)].load(std::memory_order_acquire);
+                auto *replayed = context->slots.segment(number);
                 const auto count = static_cast<std::size_t>(detail::raw(certificate.seal.used_end) -
                                                             detail::first_object);
                 if (!replayed ||
@@ -406,7 +404,7 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
             context->owned.reserve(context->owned.size() + pins.size());
             for (auto &pin : pins) {
                 const auto number = pin->registration.number;
-                auto *old = context->slots[detail::raw(number)].load(std::memory_order_acquire);
+                auto *old = context->slots.segment(number);
                 if (old && old->admitted.exchange(false, std::memory_order_acq_rel)) {
                     Registry::remove(old->registration);
                 }
@@ -541,8 +539,7 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
         std::map<SegmentNumber, Segment *> final;
         for (const auto &owned : current->owned) {
             final.insert_or_assign(owned->registration.number,
-                                   current->slots[detail::raw(owned->registration.number)].load(
-                                       std::memory_order_acquire));
+                                   current->slots.segment(owned->registration.number));
         }
         for (const auto &[number, image] : final) {
             const auto retained = state_->certificates.find(number);
@@ -608,8 +605,7 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
             throw DatabaseRefused(Refusal::activation_changed);
         }
         const auto &target = *state_->target;
-        auto *image = state_->working.context_handle()->slots[detail::raw(target.number)].load(
-            std::memory_order_acquire);
+        auto *image = state_->working.context_handle()->slots.segment(target.number);
         if (!image || !image->mapping) {
             throw DatabaseRefused(Refusal::missing, target.number);
         }

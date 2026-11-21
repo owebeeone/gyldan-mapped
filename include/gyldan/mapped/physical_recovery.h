@@ -327,7 +327,7 @@ template <class Traits = MappedTraits<>> class PhysicalRecovery {
         registration.capacity = detail::raw(context->root_mapping->length());
         registration.end.store(registration.capacity, std::memory_order_relaxed);
         Registry::install(registration);
-        context->bases[0].store(registration.base, std::memory_order_release);
+        context->slots.set_base(SegmentNumber::control(), registration.base);
         context->bindings.emplace(
             std::uint16_t{0}, typename Space::FileBinding{control_name(token.old_.context_handle()),
                                                           context->root_file->physical(),

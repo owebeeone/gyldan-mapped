@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <stdexcept>
 namespace m = gyldan::mapped;
 namespace f = gyldan::files;
 namespace g = gyldan::generations;
@@ -121,6 +122,23 @@ struct ObservedFolder : f::DiskFolders::folder {
     inline static bool fail_after_prepare = false;
     inline static bool fail_remove = false;
     inline static thread_local const f::FileName *protected_file = nullptr;
+    inline static std::atomic<unsigned> scans{0};
+    inline static thread_local const std::function<void()> *after_scan = nullptr;
+
+    // Each Catalog scan lists the folder's entries once.
+    std::vector<f::FileName> entries() const {
+        ++scans;
+        return Base::entries();
+    }
+
+    // A Catalog scan ends by pruning expired identities, after it has observed every entry
+    // and before its caller sees the inventory.
+    void prune_expired_identities() const {
+        Base::prune_expired_identities();
+        if (after_scan) {
+            (*after_scan)();
+        }
+    }
 
     template <class Prepare> auto create(const f::FileName &name, Prepare &&prepare) {
         return Base::create(name, [&](auto &file) {
@@ -191,10 +209,53 @@ class MappedFailures : public ::testing::Test {
         ObservedFolder::fail_after_prepare = false;
         ObservedFolder::fail_remove = false;
         ObservedFolder::protected_file = nullptr;
+        ObservedFolder::after_scan = nullptr;
         for (const auto &name : folder.entries()) {
             folder.remove(name);
         }
         std::filesystem::remove_all(path);
+    }
+
+    std::filesystem::path segment_path(m::SegmentNumber number) {
+        c::Catalog<c::CatalogTraits<ObservedFolder>> catalog(folder, m::kind_readers());
+        const auto inventory = catalog.scan();
+        if (const auto *database = inventory.database(settings().naming.handle.database)) {
+            for (const auto &item : database->files()) {
+                if (item.header.coordinates.segment_number() ==
+                    c::SegmentNumber::of(b::NumberAccess::raw(number))) {
+                    return path / item.name.native();
+                }
+            }
+        }
+        throw std::logic_error("missing test segment");
+    }
+};
+
+// Changes the folder once, when the scan that brings the scan count to `scan` ends.
+class AfterScan {
+    std::function<void()> hook_;
+    bool ran_ = false;
+
+  public:
+    AfterScan(unsigned scan, std::function<void()> change)
+        : hook_([this, scan, change = std::move(change)] {
+              if (!ran_ && ObservedFolder::scans.load() == scan) {
+                  ran_ = true;
+                  change();
+              }
+          }) {
+        ObservedFolder::after_scan = &hook_;
+    }
+
+    AfterScan(const AfterScan &) = delete;
+    AfterScan &operator=(const AfterScan &) = delete;
+
+    ~AfterScan() {
+        ObservedFolder::after_scan = nullptr;
+    }
+
+    bool ran() const noexcept {
+        return ran_;
     }
 };
 
@@ -481,5 +542,101 @@ TEST_F(MappedFailures, PendingSealCanBeQueriedAndTheNextCommitCanPublishDuringFl
     ASSERT_EQ(result.progress, m::SealProgress::completed);
     ASSERT_TRUE(result.durable_seal);
     EXPECT_EQ(result.durable_seal->generation, generation);
+}
+
+TEST_F(MappedFailures, OpenScansOnceForItsRootAndOnceForAllListedSegments) {
+    const auto spec = settings();
+    auto space = Space::create_unit(folder, spec);
+    space.record_boot();
+    space.prepare_through(m::SegmentNumber::at(4));
+    const auto scans_to_open = [&](m::Access access) {
+        const auto before = ObservedFolder::scans.load();
+        auto opened = Space::open(folder, spec, access);
+        const auto scans = ObservedFolder::scans.load() - before;
+        for (std::uint16_t n = 1; n <= 4; ++n) {
+            EXPECT_EQ(opened.state(m::SegmentNumber::at(n)), m::MappingState::mapped) << n;
+        }
+        return scans;
+    };
+    EXPECT_EQ(scans_to_open(m::Access::reader), 2U);
+    EXPECT_EQ(scans_to_open(m::Access::writer), 2U);
+    {
+        g::HeapLock::Name name;
+        g::Writer<Space> writer(space, name, spec.capacity);
+        auto tx = writer.begin();
+        tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+        tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+        tx.publish();
+    }
+    EXPECT_EQ(scans_to_open(m::Access::reader), 2U);
+    // A writer first resolves the published boundary in its segment. That attachment keeps
+    // its own refresh; the listed segments still share one scan.
+    EXPECT_EQ(scans_to_open(m::Access::writer), 3U);
+}
+
+TEST_F(MappedFailures, OpenRefreshesOnceWhenAListedSegmentIsRenamedAfterItsScan) {
+    const auto spec = settings();
+    {
+        auto space = Space::create_unit(folder, spec);
+        space.record_boot();
+        space.prepare_through(m::SegmentNumber::at(3));
+    }
+    const auto listed = segment_path(m::SegmentNumber::at(2));
+    // A reader open scans once to bind its root, then once for its inventory.
+    const auto inventory = ObservedFolder::scans.load() + 2;
+    AfterScan renamed(inventory, [&] { std::filesystem::rename(listed, path / "renamed.bin"); });
+    auto reader = Space::open(folder, spec);
+    EXPECT_TRUE(renamed.ran());
+    EXPECT_EQ(ObservedFolder::scans.load(), inventory + 1);
+    for (std::uint16_t n = 1; n <= 3; ++n) {
+        EXPECT_TRUE(reader.view(m::SegmentNumber::at(n)).is_known()) << n;
+    }
+}
+
+TEST_F(MappedFailures, OpenRefreshesBeforeReadingAListedNameThatNowHoldsAnotherSegment) {
+    const auto spec = settings();
+    {
+        auto space = Space::create_unit(folder, spec);
+        space.record_boot();
+        space.prepare_through(m::SegmentNumber::at(3));
+    }
+    const auto second = segment_path(m::SegmentNumber::at(2));
+    const auto third = segment_path(m::SegmentNumber::at(3));
+    const auto inventory = ObservedFolder::scans.load() + 2;
+    // Each listed name is replaced by the other segment's file. Reading either header under
+    // its listed number would refuse the open as the wrong number.
+    AfterScan swapped(inventory, [&] {
+        const auto held = path / "held.bin";
+        std::filesystem::rename(second, held);
+        std::filesystem::rename(third, second);
+        std::filesystem::rename(held, third);
+    });
+    auto reader = Space::open(folder, spec);
+    EXPECT_TRUE(swapped.ran());
+    EXPECT_EQ(ObservedFolder::scans.load(), inventory + 1);
+    for (std::uint16_t n = 1; n <= 3; ++n) {
+        EXPECT_TRUE(reader.view(m::SegmentNumber::at(n)).is_known()) << n;
+    }
+}
+
+TEST_F(MappedFailures, OpenRefusesASecondFileForASegmentThatAppearsBeforeItsInventory) {
+    const auto spec = settings();
+    {
+        auto space = Space::create_unit(folder, spec);
+        space.record_boot();
+        space.prepare_through(m::SegmentNumber::at(3));
+    }
+    const auto listed = segment_path(m::SegmentNumber::at(2));
+    // The copy appears after the root's scan, so only the inventory sees both files.
+    AfterScan copied(ObservedFolder::scans.load() + 1,
+                     [&] { std::filesystem::copy_file(listed, path / "copy.bin"); });
+    try {
+        auto reader = Space::open(folder, spec);
+        FAIL() << "a second file for one segment number was accepted";
+    } catch (const m::DatabaseRefused &error) {
+        EXPECT_EQ(error.reason(), m::Refusal::wrong_number);
+        EXPECT_FALSE(error.segment());
+    }
+    EXPECT_TRUE(copied.ran());
 }
 } // namespace

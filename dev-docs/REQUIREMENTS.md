@@ -195,19 +195,27 @@ journals.
   and opens they belong to. How a stored pointer comes to the right table in
   a process that also holds segments in ordinary memory is
   gyldan-generations' to say (open decision 4 there). The table has one
-  entry for each fixed-size slice of the address space, so a lookup is a
-  shift, a load and one comparison with the segment's end, with no lock and
-  no search.
+  entry for each fixed-size slice of the address space. The entries are
+  kept in fixed-size leaves, each covering a fixed window of addresses, and
+  a fixed array holds the leaf of each window, so a lookup is a shift, a
+  load of the window's leaf, a load of the slice's entry and one comparison
+  with the segment's end, with no lock and no search.
 - **MAP-18.** Mapping a segment enters its whole range in the table, and only
   once the segment is fully set up, so a lookup never finds a segment that is
   half made. A private mapping awaiting MAP-41's first-use validation is not
   yet a usable registration; it enters the table after admission, before a
   body pointer is exposed. This does not require upfront body verification
   of all segments when a handle opens. Unmapping it clears those entries.
-- **MAP-19.** The table itself is address space reserved through gyldan-files
-  and uses physical memory only for the slices that hold segments. On
-  Windows the whole table is committed, because reading memory that is only
-  reserved faults there, and so it counts against the system's commit limit.
+- **MAP-19.** The table's leaves are memory reserved through gyldan-files.
+  A window's leaf is reserved when a segment is first entered in that
+  window, before any of the segment's entries are written; if reserving
+  fails, no entry is written and gyldan-files' failure reaches the caller.
+  A leaf is kept for the life of the process, so a lookup, which takes no
+  lock, never reads one that has been released. A lookup in a window that
+  has no leaf finds no segment. Besides the fixed array, only the leaves of
+  windows that have held segments take memory. On Windows each of them is
+  committed, because reading memory that is only reserved faults there, and
+  so counts against the system's commit limit.
 
 ### Sealing
 

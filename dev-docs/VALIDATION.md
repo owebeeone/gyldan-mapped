@@ -237,7 +237,10 @@ power-cut survival for every device/controller. Native tests validate mixed
 mapping/file I/O behavior on the listed environments. Files' own documented
 durability qualifications still apply.
 
-The direct address registry reserves 512 MiB and Windows commits it. Private
+The address registry reserves one 64 KiB leaf for each 32 GiB window that has
+held a segment, beside a 64 KiB static top array, and keeps each leaf until the
+process exits; Windows commits only those leaves. Each open space holds its
+segment slots in 4 KiB leaves of 256 numbers, created on first use. Private
 holder indexes use one pointer per eight capacity bytes. This first binding
 does not claim a memory/performance optimum or a shared registry across
 independently loaded runtimes. Variable capacities, EOF trimming, reclamation

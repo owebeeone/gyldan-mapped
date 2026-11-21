@@ -99,8 +99,10 @@ Close/destruction performs no flush, seal, boot update or other shared write
 Retained stale reads additionally retain all backing needed by their captured
 view, including targets not yet mapped when the commit failed.
 
-An independently committed unit has its own tier space and direct table of
-segment slots. Segment numbers are **local to that tier
+An independently committed unit has its own tier space and table of segment
+slots. The table has two levels indexed by the segment number; its leaves of
+256 numbers are created on first use and freed only with the space, so an
+open allocates only the leaves its numbers need. Segment numbers are **local to that tier
 space**, as in the generations design. The fixed 16-bit index capacity makes
 lookup independent of database size; typed exhaustion fails rather than wraps.
 The source-address registration identifies which open and tier own a stored
@@ -312,7 +314,11 @@ refusal in either pointer policy, distinct from MAP-71's system I/O failure.
 
 The catalogue inventory associates validated unit/working-set/segment
 coordinates with file UUIDs and observed paths. That is the initial mapping
-for cold attachment; a segment coordinate is not itself a file UUID. A file
+for cold attachment; a segment coordinate is not itself a file UUID. An open
+attaches each segment that inventory lists by the name observed there.
+Segments that the inventory lists attach without a further scan unless a
+listed name has gone or now leads to another physical file; identity is
+checked before the header is read. A file
 created later is found through the agreed CAT-50 naming convention and
 revalidated before insertion in the local inventory. A mismatch is reported,
 not hidden by accepting a filename as membership authority. No persistent
@@ -332,16 +338,22 @@ retain files' I/O cause instead.
 
 ## Process address registry and mapping lifetime
 
-Reserve a direct array for addresses below 2^48, with one atomic registration
-pointer per 4 MiB slice, as the settled MAP-17 choice requires. These are fixed
-runtime constants, not persistent fields or caller tuning parameters. The
-array has 2^26 entries; with 8-byte entries its address range is 512 MiB.
-Use files' zero-readable `Reservation` (FILES-45). On macOS and Linux, only
-written table pages consume physical memory. On Windows the entire table is
-committed from the start and counts against commit limits (MAP-19). Do not
-implement an unreadable sparse reservation or demand-commit on lookup.
-Check address arithmetic and complete reservation size before setup; failure
-is an explicit open/runtime setup error.
+Keep one atomic registration pointer per 4 MiB slice for addresses below 2^48,
+as the settled MAP-17 choice requires. These are fixed runtime constants, not
+persistent fields or caller tuning parameters. The 2^26 entries are held in
+64 KiB leaves of 8192 entries, each covering a 32 GiB window. A
+constant-initialised static top array of 8192 leaf pointers (64 KiB of
+zero-initialised static storage) names them; a null pointer means the window
+has no leaf. Each leaf is a files zero-readable `Reservation` (FILES-45),
+reserved under the registry mutex by the first registration in its window and
+never released while the process runs. Only leaves in use consume memory: on
+Windows each is committed and counts against commit limits, and on macOS and
+Linux only written leaf pages consume physical memory (MAP-19). A process
+whose segments all lie in one window uses 128 KiB. Do not implement an
+unreadable sparse reservation or demand-commit on lookup. Leaf size and count
+are compile-time constants, checked statically. A leaf reservation failure is
+an explicit setup error of the open or later attachment whose registration
+first needs that leaf; it publishes no entry.
 
 Segment reservations are slice-aligned and rounded to whole slices, using
 files' aligned reservation capability. No slice may contain two independently
@@ -355,14 +367,16 @@ addresses still fail actual body bounds checks.
 
 Register only after mapping, metadata validation and any required first-use
 integrity check succeed. Initial private mappings may therefore await admission
-without any usable registry entry. Publish record
-pointers with release ordering; lookup shifts the address, loads one entry
-with acquire ordering and performs bounded range validation. This is not a
-growing map, interval-tree search or lazily allocated lookup. Every in-range
-empty table entry is readable as zero from setup, including slices that have
-never held a mapping. Registry initialization is an explicit open/runtime
-setup operation. Later attachment may allocate its registration metadata;
-an already admitted pointer follow does not allocate or grow the registry.
+without any usable registry entry. Registration reserves every leaf its range
+needs before it publishes any entry. Publish leaf and record pointers with
+release ordering; lookup shifts the address, loads the window's leaf pointer
+and then one entry, each with acquire ordering, and performs bounded range
+validation. A null leaf pointer is a miss. This is not a growing map or
+interval-tree search, and lookup never allocates. Every in-range empty entry
+reads as zero, whether its window has no leaf or its leaf has never held a
+mapping in that slice. An open or a later attachment may reserve a leaf as
+well as allocate its registration metadata; an already admitted pointer
+follow does not allocate or grow the registry.
 
 The application/native binding must supply one process registry to all mapped
 spaces. Do not rely on separate template statics in independently loaded
@@ -695,7 +709,7 @@ helper processes on each target system.
 | MAP-14, MAP-50, MAP-51 | Open/tier identity | Two opens, several independent tiers and repeated local segment numbers resolve through the correct owning space; cross-tier ordinary pointers refuse. |
 | MAP-15 | Initial mapping and later attachment | Open maps all existing segments of the selected working set and no unrelated handle. Fail midway and release only newly owned resources. First-use validation admits a private mapped target before any body exposure; checksum failure remains named damage in both pointer policies. Grow from another process; direct stored/runtime access attaches the later target, preserves the captured snapshot, propagates injected I/O failure without staling and succeeds on retry. No partial view/registration escapes; admitted warm follows allocate nothing and perform no OS work. |
 | MAP-16 | Staged creation | Fail every write/sync/rename phase and race creators; no partial final file and exactly one successful name owner. |
-| MAP-17, MAP-18, MAP-19, MAP-89 | Address registry | Shift/load lookup counts independent of mapped segment count, 4 MiB slices below 2^48, full Windows commit accounting, sparse Unix physical-page accounting, full-range registration and teardown, two-open aliases, bounds and zero entries. Reject an out-of-range mapping without retaining it. |
+| MAP-17, MAP-18, MAP-19, MAP-89 | Address registry | Shift/load lookup counts independent of mapped segment count, 4 MiB slices below 2^48, leaves reserved only for windows that hold registrations and kept after removal, a failed leaf reservation that publishes no entry, full-range registration across leaves and teardown, lookups racing leaf creation, two-open aliases, bounds and zero entries. Reject an out-of-range mapping without retaining it. |
 | MAP-20, MAP-80 | Capacity admission | Count no file creation inside admitted apply/publish. Reject an object too large for configured usable capacity before file/number/mark changes. Exhaust preparation and inject failure before apply; a transaction with many fitting objects is not silently capped. The precreation proof below remains required. |
 | MAP-81, MAP-82, MAP-88 | Size and length | Compile-check configured capacity size-unit compatibility. Require full physical length before mapping, including validly sealed files; refuse shortened or longer files as wrong-length damage. Exact seal contents bound integrity work without an unused-tail scan or truncate. |
 | MAP-83, MAP-84 | Creation failures and leftovers | Fail before/after final naming. Successful cleanup leaves no created names or changed open; retry works. Failed cleanup preserves both causes and observed path/identity/state/uncertainty, including a valid final file with uncertain name durability. Retry inspects/revalidates and never overwrites blindly or calls this a journal commit outcome. No automatic deletion of planted leftovers or lookalikes; only shared-authorized unit cleanup runs. |

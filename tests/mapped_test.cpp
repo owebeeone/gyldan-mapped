@@ -632,6 +632,228 @@ TEST_F(MappedDisk, MissingPreparationIsNamedAndPlanHasNoTransactionCap) {
     EXPECT_NO_THROW(tx.publish());
 }
 
+namespace {
+// A Files-shaped reservation over ordinary zeroed memory that records every reservation and
+// can refuse from a chosen one on. Each tag gives its own registry instantiation, so these
+// tests see only their own leaves, whatever order they run in.
+template <class Tag> class CountedReservation {
+    std::unique_ptr<std::uintptr_t[]> words_;
+
+    explicit CountedReservation(std::size_t words)
+        : words_(std::make_unique<std::uintptr_t[]>(words)) {}
+
+  public:
+    inline static std::vector<std::uint64_t> reserved;
+    inline static std::size_t refused_from = std::numeric_limits<std::size_t>::max();
+
+    static CountedReservation reserve(Count size) {
+        if (reserved.size() >= refused_from) {
+            throw f::IoError(f::IoFault::reserve,
+                             std::make_error_code(std::errc::not_enough_memory),
+                             f::IoSubject::system(f::SystemResource::address_space));
+        }
+        const auto bytes = b::NumberAccess::raw(size);
+        CountedReservation memory(static_cast<std::size_t>(bytes / sizeof(std::uintptr_t)));
+        reserved.push_back(bytes);
+        return memory;
+    }
+
+    std::byte *base() const noexcept {
+        return reinterpret_cast<std::byte *>(words_.get());
+    }
+};
+
+struct WindowTag;
+struct SpanTag;
+struct RaceTag;
+constexpr std::uint64_t registry_slice = m::detail::slice_bytes;
+constexpr std::uint64_t registry_window = std::uint64_t{1} << 35;
+constexpr std::uint64_t registry_leaf = 65536;
+
+std::byte *registry_address(std::uint64_t at) {
+    return reinterpret_cast<std::byte *>(static_cast<std::uintptr_t>(at));
+}
+
+std::uint64_t registry_at(const std::byte *address) {
+    return reinterpret_cast<std::uintptr_t>(address);
+}
+} // namespace
+
+// Leaves live as long as the process, so each repetition of these tests in one process
+// (--gtest_repeat) works in address windows that it has not used before.
+TEST(MappedRegistry, LeavesAreReservedOnlyForWindowsThatHoldRegistrations) {
+    using Reservation = CountedReservation<WindowTag>;
+    using Table = m::detail::AddressTable<Reservation>;
+    static std::uint64_t runs = 0;
+    const auto run = runs++;
+    if (run >= 1000) {
+        GTEST_SKIP() << "every window this test uses already has a leaf";
+    }
+    const auto w = (1 + 8 * run) * registry_window;
+    const auto window = registry_window;
+    const auto slice = registry_slice;
+    const auto reserved = Reservation::reserved.size();
+    EXPECT_EQ(Table::find(registry_address(w + 5 * slice)), nullptr);
+    EXPECT_EQ(Table::find(nullptr), nullptr);
+
+    m::detail::AddressRegistration first{};
+    first.base = registry_address(w + 5 * slice);
+    first.capacity = registry_leaf;
+    Table::install(first);
+    EXPECT_EQ(Reservation::reserved.size(), reserved + 1);
+    EXPECT_EQ(Reservation::reserved.back(), registry_leaf);
+    EXPECT_EQ(Table::find(first.base), &first);
+    EXPECT_EQ(Table::find(registry_address(registry_at(first.base) + registry_leaf - 1)), &first);
+    EXPECT_EQ(Table::find(registry_address(registry_at(first.base) + registry_leaf)), nullptr);
+    EXPECT_EQ(Table::find(registry_address(registry_at(first.base) - 1)), nullptr);
+    EXPECT_EQ(Table::find(registry_address(w + 6 * slice)), nullptr);
+    EXPECT_EQ(Table::find(registry_address(w + window + 5 * slice)), nullptr);
+    EXPECT_EQ(Table::find(registry_address(m::detail::address_end - 1)), nullptr);
+    EXPECT_EQ(Table::find(registry_address(m::detail::address_end)), nullptr);
+    EXPECT_EQ(Reservation::reserved.size(), reserved + 1);
+
+    m::detail::AddressRegistration second{};
+    second.base = registry_address(w + 100 * slice);
+    second.capacity = 2 * slice;
+    Table::install(second);
+    m::detail::AddressRegistration third{};
+    third.base = registry_address(w + 4 * window);
+    third.capacity = slice;
+    Table::install(third);
+    EXPECT_EQ(Reservation::reserved.size(), reserved + 2);
+    EXPECT_EQ(Table::find(registry_address(registry_at(second.base) + slice + 1)), &second);
+    EXPECT_EQ(Table::find(registry_address(registry_at(third.base) + slice - 1)), &third);
+    EXPECT_EQ(Table::find(first.base), &first);
+
+    Table::remove(first);
+    EXPECT_EQ(Table::find(first.base), nullptr);
+    EXPECT_EQ(Table::find(second.base), &second);
+    Table::install(first);
+    EXPECT_EQ(Table::find(first.base), &first);
+    EXPECT_EQ(Reservation::reserved.size(), reserved + 2);
+
+    m::detail::AddressRegistration absent{};
+    absent.base = registry_address(w + 6 * window + slice);
+    absent.capacity = slice;
+    static_assert(noexcept(Table::remove(absent)));
+    Table::remove(absent);
+    EXPECT_EQ(Table::find(absent.base), nullptr);
+    EXPECT_EQ(Reservation::reserved.size(), reserved + 2);
+
+    Table::remove(first);
+    Table::remove(second);
+    Table::remove(third);
+    EXPECT_EQ(Table::find(first.base), nullptr);
+    EXPECT_EQ(Table::find(registry_address(registry_at(second.base) + slice)), nullptr);
+    EXPECT_EQ(Table::find(third.base), nullptr);
+    EXPECT_EQ(Reservation::reserved.size(), reserved + 2);
+}
+
+TEST(MappedRegistry, RangeAcrossLeavesPublishesNothingUntilEveryLeafIsReserved) {
+    using Reservation = CountedReservation<SpanTag>;
+    using Table = m::detail::AddressTable<Reservation>;
+    static std::uint64_t runs = 0;
+    const auto run = runs++;
+    if (run >= 4000) {
+        GTEST_SKIP() << "every window this test uses already has a leaf";
+    }
+    const auto slice = registry_slice;
+    const auto reserved = Reservation::reserved.size();
+    m::detail::AddressRegistration record{};
+    record.base = registry_address((2 + 2 * run) * registry_window - slice);
+    record.capacity = 3 * slice;
+    const auto expect_none = [&] {
+        for (std::uint64_t at = 0; at < 3 * slice; at += slice) {
+            EXPECT_EQ(Table::find(registry_address(registry_at(record.base) + at)), nullptr);
+        }
+    };
+
+    Reservation::refused_from = reserved;
+    try {
+        Table::install(record);
+        ADD_FAILURE() << "the first leaf reservation was refused";
+    } catch (const f::IoError &error) {
+        EXPECT_EQ(error.fault(), f::IoFault::reserve);
+    }
+    EXPECT_EQ(Reservation::reserved.size(), reserved);
+    expect_none();
+
+    Reservation::refused_from = reserved + 1;
+    try {
+        Table::install(record);
+        ADD_FAILURE() << "the second leaf reservation was refused";
+    } catch (const f::IoError &error) {
+        EXPECT_EQ(error.fault(), f::IoFault::reserve);
+    }
+    EXPECT_EQ(Reservation::reserved.size(), reserved + 1);
+    expect_none();
+
+    Reservation::refused_from = std::numeric_limits<std::size_t>::max();
+    Table::install(record);
+    EXPECT_EQ(Reservation::reserved.size(), reserved + 2);
+    for (std::uint64_t at = 0; at < 3 * slice; at += slice) {
+        EXPECT_EQ(Table::find(registry_address(registry_at(record.base) + at)), &record);
+    }
+    EXPECT_EQ(Table::find(registry_address(registry_at(record.base) + 3 * slice - 1)), &record);
+    EXPECT_EQ(Table::find(registry_address(registry_at(record.base) + 3 * slice)), nullptr);
+    Table::remove(record);
+    expect_none();
+}
+
+TEST(MappedRegistry, LookupsRacingLeafCreationSeeNothingOrTheWholeRegistration) {
+    using Reservation = CountedReservation<RaceTag>;
+    using Table = m::detail::AddressTable<Reservation>;
+    static std::uint64_t runs = 0;
+    const auto run = runs++;
+    if (run >= 127) {
+        GTEST_SKIP() << "every window this test uses already has a leaf";
+    }
+    constexpr std::size_t records = 64;
+    const auto reserved = Reservation::reserved.size();
+    std::array<m::detail::AddressRegistration, records> registrations{};
+    for (std::size_t i = 0; i < records; ++i) {
+        registrations[i].base =
+            registry_address((128 * i + 1 + run) * registry_window + i * registry_slice);
+        registrations[i].capacity = registry_slice;
+    }
+    std::atomic<std::size_t> installed{0};
+    std::atomic<bool> wrong{false};
+    const auto read = [&] {
+        for (;;) {
+            const auto done = installed.load(std::memory_order_acquire);
+            for (std::size_t i = 0; i < records; ++i) {
+                const auto &record = registrations[i];
+                const auto *found =
+                    Table::find(registry_address(registry_at(record.base) + registry_slice / 2));
+                const bool published = i < done;
+                if (found != &record && (published || found != nullptr)) {
+                    wrong.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (done == records) {
+                return;
+            }
+        }
+    };
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back(read);
+    }
+    for (std::size_t i = 0; i < records; ++i) {
+        Table::install(registrations[i]);
+        installed.store(i + 1, std::memory_order_release);
+    }
+    for (auto &reader : readers) {
+        reader.join();
+    }
+    EXPECT_FALSE(wrong.load());
+    EXPECT_EQ(Reservation::reserved.size(), reserved + records);
+    for (auto &record : registrations) {
+        Table::remove(record);
+        EXPECT_EQ(Table::find(record.base), nullptr);
+    }
+}
+
 TEST_F(MappedDisk, AddressSlicesAndRemappingPreserveRuntimeIdentity) {
     space->prepare_segment(m::SegmentNumber::first());
     g::BumpAllocator<Space> allocator(*space, g::AllocationMark::start(), spec().capacity);
@@ -649,6 +871,105 @@ TEST_F(MappedDisk, AddressSlicesAndRemappingPreserveRuntimeIdentity) {
     EXPECT_FALSE(Space::locate(old));
     EXPECT_EQ(value.pointer->value.value(), 33U);
     EXPECT_EQ(decltype(value.pointer)::from_address(value.pointer.get()), value.pointer);
+}
+
+// A space keeps its segment slots in leaves of 256 numbers, created on first use, instead of
+// a table with an entry for every number in the context that every open allocates. Two such
+// inline tables made it 1,050,200 bytes. Above 1,040,368 bytes, the Windows process heap
+// maps, zero-faults and releases a fresh block for each allocation.
+TEST(MappedContext, ContextHoldsNoTableForEverySegmentNumber) {
+    constexpr std::size_t every_number = std::size_t{1} << 16;
+    EXPECT_LT(sizeof(Space::context), every_number * sizeof(void *));
+}
+
+// Numbers at both edges of a leaf and the last number attach, resolve, unmap and reattach as
+// the first one does. Numbers never attached, in a leaf that exists or in one that does not,
+// stay missing. Lookups of either kind allocate nothing.
+TEST_F(MappedDisk, SlotLeavesCoverTheWholeSegmentNumberDomain) {
+    const std::array numbers{m::SegmentNumber::first(), m::SegmentNumber::at(255),
+                             m::SegmentNumber::at(256), m::SegmentNumber::at(65535)};
+    const std::array absent{m::SegmentNumber::at(2), m::SegmentNumber::at(257),
+                            m::SegmentNumber::at(4096), m::SegmentNumber::at(65534)};
+    for (const auto number : numbers) {
+        space->prepare_segment(number);
+    }
+    const auto check = [&](const Space &opened) {
+        auto *s = opened.context_handle();
+        for (const auto number : numbers) {
+            auto *resolved = Space::address(s, number, Offset::at(8192));
+            EXPECT_EQ(resolved, opened.view(number).base() + 8192);
+            EXPECT_EQ(opened.state(number), m::MappingState::mapped);
+        }
+        auto *root = Space::address(s, m::SegmentNumber::control(), Offset::at(8));
+        EXPECT_EQ(root, opened.view(m::SegmentNumber::control()).base() + 8);
+        for (const auto number : absent) {
+            try {
+                static_cast<void>(Space::address(s, number, Offset::at(8192)));
+                ADD_FAILURE() << "a number never attached has no address";
+            } catch (const m::DatabaseRefused &error) {
+                EXPECT_EQ(error.reason(), m::Refusal::missing);
+            }
+        }
+        std::uint64_t found = 0;
+        begin_allocation_probe();
+        for (const auto number : numbers) {
+            found += Space::address(s, number, Offset::at(8192)) != nullptr ? 1 : 0;
+            found += opened.state(number) == m::MappingState::mapped ? 1 : 0;
+        }
+        for (const auto number : absent) {
+            found += opened.state(number) == m::MappingState::mapped ? 1 : 0;
+        }
+        const auto allocations = end_allocation_probe();
+        EXPECT_EQ(b::NumberAccess::raw(allocations), 0U);
+        EXPECT_EQ(found, 2 * numbers.size());
+    };
+    check(*space);
+    space->unmap(m::SegmentNumber::at(65535));
+    EXPECT_EQ(space->state(m::SegmentNumber::at(65535)), m::MappingState::not_mapped);
+    check(*space);
+    check(Space::open(folder, spec()));
+}
+
+// Lock-free lookups racing the creation of new leaves see each number either without a
+// segment or with its attached mapping, and see every segment prepared before they looked.
+TEST_F(MappedDisk, SlotLookupsRacingLeafCreationSeeNothingOrTheAttachedSegment) {
+    constexpr std::size_t leaves = 8;
+    std::vector<m::SegmentNumber> numbers;
+    for (std::size_t i = 0; i < leaves; ++i) {
+        numbers.push_back(m::SegmentNumber::at(static_cast<std::uint16_t>(256 * (i + 1) + 7)));
+    }
+    std::atomic<std::size_t> prepared{0};
+    std::atomic<bool> wrong{false};
+    const auto read = [&] {
+        for (;;) {
+            const auto done = prepared.load(std::memory_order_acquire);
+            for (std::size_t i = 0; i < leaves; ++i) {
+                const bool mapped = space->state(numbers[i]) == m::MappingState::mapped;
+                if (i < done && !mapped) {
+                    wrong.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (done == leaves) {
+                return;
+            }
+            std::this_thread::yield();
+        }
+    };
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back(read);
+    }
+    for (std::size_t i = 0; i < leaves; ++i) {
+        space->prepare_segment(numbers[i]);
+        prepared.store(i + 1, std::memory_order_release);
+    }
+    for (auto &reader : readers) {
+        reader.join();
+    }
+    EXPECT_FALSE(wrong.load());
+    for (const auto number : numbers) {
+        EXPECT_EQ(space->state(number), m::MappingState::mapped);
+    }
 }
 
 TEST_F(MappedDisk, WarmFollowsAllocateNothing) {
