@@ -59,6 +59,9 @@ ctest --preset debug
 
 Release and sanitizer presets, isolated public-header builds, multi-TU consumers,
 `add_subdirectory` and installed `find_package` checks are supplied.
+The `release-unchecked` preset runs the same tests with the test-only
+`GYLDAN_TEST_UNCHECKED` option, which selects unchecked default storage
+policies for faster routine runs; see the gyldan-store README.
 
 From the workspace root, dispatch the private configured environments together:
 
