@@ -31,7 +31,7 @@ inline void checksum(base::Bytes &bytes, std::size_t payload) {
 
 inline constexpr std::uint64_t segment_magic = 0x67796c7365673031ULL;
 inline constexpr std::uint64_t segment_magic_v2 = 0x67796c7365673032ULL;
-inline constexpr std::uint64_t root_magic = 0x67796c726f6f7432ULL;
+inline constexpr std::uint64_t root_magic = 0x67796c726f6f7433ULL;
 inline constexpr std::uint64_t seal_magic = 0x67796c7365616c31ULL;
 } // namespace detail
 
@@ -113,25 +113,36 @@ inline SegmentHeader read_segment_header(base::ByteView bytes) {
             read_seal(bytes.subspan(detail::seal_offset, detail::seal_bytes), capacity), current};
 }
 
-inline base::Bytes encode_root_header(Tier tier, SegmentSize capacity, std::size_t common = 120) {
+inline base::Bytes encode_root_header(Tier tier, SegmentSize capacity, std::size_t common = 120,
+                                     base::TreeLayout tree_layout = {}) {
+    if (!tree_layout.valid()) {
+        throw DatabaseRefused(Refusal::damaged);
+    }
     base::Bytes bytes(detail::root_header_bytes, 0);
     detail::put(bytes, 0, detail::root_magic);
     detail::put(bytes, 8, detail::raw(capacity));
     detail::put(bytes, 16, detail::raw(tier), 2);
     detail::put(bytes, 18, common, 2);
+    detail::put(bytes, 20, tree_layout.bplus_node_size, 2);
+    detail::put(bytes, 22, tree_layout.radix_node_size, 2);
     detail::checksum(bytes, 24);
     detail::put(bytes, detail::ready_offset, 1);
     return bytes;
 }
 
-inline void validate_root_header(base::ByteView bytes, Tier tier, SegmentSize capacity) {
+inline base::TreeLayout validate_root_header(base::ByteView bytes, Tier tier, SegmentSize capacity) {
     if (bytes.size() < detail::root_header_bytes || detail::get(bytes, 0) != detail::root_magic ||
         !detail::checksum_good(bytes, 24) || detail::get(bytes, 8) != detail::raw(capacity) ||
         detail::get(bytes, 16, 2) != detail::raw(tier) ||
-        detail::get(bytes, 18, 2) > detail::root_common_limit || detail::get(bytes, 20, 4) != 0 ||
+        detail::get(bytes, 18, 2) > detail::root_common_limit ||
         detail::get(bytes, 28, 4) != 0) {
         throw DatabaseRefused(Refusal::damaged);
     }
+    const base::TreeLayout layout{detail::get(bytes, 20, 2), detail::get(bytes, 22, 2)};
+    if (!layout.valid()) {
+        throw DatabaseRefused(Refusal::damaged);
+    }
+    return layout;
 }
 
 inline RootSnapshot read_root_kind(const catalog::CommonHeader &common, base::ByteView bytes) {
@@ -148,7 +159,7 @@ inline RootSnapshot read_root_kind(const catalog::CommonHeader &common, base::By
     }
     const auto capacity = SegmentSize::of(base::ByteCount::bytes(detail::get(bytes, 8)));
     const auto tier = Tier::of(static_cast<std::uint16_t>(detail::get(bytes, 16, 2)));
-    validate_root_header(bytes, tier, capacity);
+    const auto tree_layout = validate_root_header(bytes, tier, capacity);
     const auto at = [&](std::size_t offset, std::size_t count) {
         return bytes.subspan(offset - common_size, count);
     };
@@ -189,7 +200,8 @@ inline RootSnapshot read_root_kind(const catalog::CommonHeader &common, base::By
             boot,
             tier,
             capacity,
-            std::move(physical)};
+            std::move(physical),
+            tree_layout};
 }
 
 inline catalog::KindReaders kind_readers() {
@@ -239,7 +251,7 @@ inline catalog::KindReaders kind_readers() {
                     }
                 });
     readers.add({catalog::FileKind::root(),
-                 catalog::MajorVersion::of(2),
+                 catalog::MajorVersion::of(3),
                  base::ByteCount::bytes(detail::root_first_object - detail::root_common_limit),
                  base::ByteCount::bytes(detail::root_first_object),
                  {catalog::FileRole::unit_root}},

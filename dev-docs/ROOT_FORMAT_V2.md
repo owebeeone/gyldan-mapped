@@ -1,9 +1,9 @@
 # Root format and Shared activation
 
-17 November 2026. Root kind major version 2 supersedes the initial checkpoint's
-single-word root format. Segment kind version 1 is unchanged. Version 1 roots
-are refused as unsupported derived state; Shared reconstructs them from journals.
-No OS-specific code is introduced outside gyldan-files.
+Root kind major version 3 adds the handle's immutable tree layout to the
+checkpoint format. The numbered segment format is unchanged by this revision.
+The journal header records the same layout so Shared can reconstruct a missing
+working copy.
 
 ## Layout and inspection
 
@@ -21,6 +21,11 @@ first generations allocation prefix starts there and its descriptor starts at
 | 2048 | 768 | Lineage record B. |
 | 4096 | 256 | Transaction head B, within the second 4 KiB block. |
 | 8192 | Generations-defined | First allocation prefix and published generation descriptor. |
+
+The immutable prefix stores the B+ node capacity and radix width as two
+big-endian 16-bit words at kind-relative offsets 20 and 22. The existing CRC
+covers both words. The root inspector returns them in `RootSnapshot`, and
+`unit_spec(naming)` carries them to the native storage adapter.
 
 The root common header is bounded to 256 bytes in this version. First-build
 handles have zero or one direct parent, fitting this bound. Enlarging ancestry

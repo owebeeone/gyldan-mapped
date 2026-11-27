@@ -252,7 +252,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     static catalog::CommonHeader header(context *s, bool root, SegmentNumber number) {
         const auto &handle = s->spec.naming.handle;
         return {root ? catalog::FileKind::root() : catalog::FileKind::segment(),
-                {catalog::MajorVersion::of(2), catalog::MinorVersion::of(0)},
+                {catalog::MajorVersion::of(root ? 3 : 2), catalog::MinorVersion::of(0)},
                 catalog::CommonVersion::current(),
                 handle.database,
                 catalog::FileId::from_uuid(s->uuids.next()),
@@ -409,7 +409,10 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             (found->second.physical != file.physical() || found->second.file != read.common.file)) {
             throw DatabaseRefused(Refusal::damaged);
         }
-        validate_root_header(read.kind, s->spec.tier, s->spec.capacity);
+        if (validate_root_header(read.kind, s->spec.tier, s->spec.capacity) !=
+            s->spec.tree_layout) {
+            throw DatabaseRefused(Refusal::invalid_lineage);
+        }
         const auto root = read_root_kind(read.common, read.kind);
         if (!s->control_only && root.standing() == Standing::replaced) {
             throw DatabaseRefused(Refusal::replaced);
@@ -663,7 +666,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (common_size > detail::root_common_limit) {
             throw DatabaseRefused(Refusal::unsupported_format);
         }
-        auto kind = encode_root_header(s->spec.tier, s->spec.capacity, common_size);
+        auto kind = encode_root_header(s->spec.tier, s->spec.capacity, common_size,
+                                       s->spec.tree_layout);
         kind.resize(static_cast<std::size_t>(detail::root_first_object) - common_size, 0);
         if (s->spec.initial_availability == Availability::rebuilding) {
             detail::put(kind, detail::ready_offset, 0);

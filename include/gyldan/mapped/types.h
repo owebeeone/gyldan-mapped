@@ -1,4 +1,5 @@
 #pragma once
+#include <gyldan/base/tree_layout.h>
 #include <algorithm>
 #include <array>
 #include <exception>
@@ -190,14 +191,17 @@ class RootSnapshot {
     Tier tier_;
     SegmentSize capacity_;
     std::optional<PhysicalRecoveryRecord> physical_recovery_;
+    base::TreeLayout tree_layout_;
 
   public:
     RootSnapshot(catalog::CommonHeader common, RootLineage lineage, RootHead head,
                  Availability availability, Standing standing, files::BootIdentity boot, Tier tier,
-                 SegmentSize capacity, std::optional<PhysicalRecoveryRecord> physical_recovery = {})
+                 SegmentSize capacity, std::optional<PhysicalRecoveryRecord> physical_recovery = {},
+                 base::TreeLayout tree_layout = {})
         : common_(std::move(common)), lineage_(std::move(lineage)), head_(std::move(head)),
           availability_(availability), standing_(standing), boot_(boot), tier_(tier),
-          capacity_(capacity), physical_recovery_(std::move(physical_recovery)) {}
+          capacity_(capacity), physical_recovery_(std::move(physical_recovery)),
+          tree_layout_(tree_layout) {}
 
     RootIdentity identity() const {
         return {common_.database, common_.unit, *common_.coordinates.working_set(), common_.file};
@@ -235,6 +239,10 @@ class RootSnapshot {
         return capacity_;
     }
 
+    base::TreeLayout tree_layout() const noexcept {
+        return tree_layout_;
+    }
+
     files::BootIdentity recorded_boot() const noexcept {
         return boot_;
     }
@@ -256,6 +264,7 @@ struct UnitSpec {
     Availability initial_availability = Availability::ready;
     Incarnation incarnation = Incarnation::first();
     std::optional<RootIdentity> predecessor{};
+    base::TreeLayout tree_layout{};
 };
 
 inline UnitSpec RootSnapshot::unit_spec(const catalog::NamingContext &naming) const {
@@ -269,7 +278,8 @@ inline UnitSpec RootSnapshot::unit_spec(const catalog::NamingContext &naming) co
             capacity_,
             availability_,
             lineage_.incarnation,
-            lineage_.predecessor};
+            lineage_.predecessor,
+            tree_layout_};
 }
 enum class SealProgress { idle, completed, protection_failed };
 
