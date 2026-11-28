@@ -92,6 +92,7 @@ TEST_F(MappedDisk, TypedRootInspectionPreservesCommonHeaderAndAllocatorSettings)
     const auto root = m::inspect_root(file, known);
     EXPECT_EQ(root.identity(), space->root_identity());
     EXPECT_EQ(root.common(), known.header);
+    EXPECT_EQ(root.common().version.major, c::MajorVersion::of(4));
     EXPECT_EQ(root.head().sequence, m::HeadSequence::first());
     EXPECT_EQ(root.head().address, g::Snapshot<Space>::latest(*space).address());
     EXPECT_EQ(root.lineage().phase, m::RootPhase::active);
@@ -102,6 +103,107 @@ TEST_F(MappedDisk, TypedRootInspectionPreservesCommonHeaderAndAllocatorSettings)
     EXPECT_EQ(b::NumberAccess::raw(g::Snapshot<Space>::latest(*space).descriptor().offset()),
               8256U);
     EXPECT_EQ(file.read(Offset::zero(), known.layout.common.count), known.common_bytes);
+}
+
+TEST_F(MappedDisk, HeaderVersionsSeparateRootLayoutFromSegmentEnvelope) {
+    const auto number = m::SegmentNumber::first();
+    space->prepare_segment(number);
+    const auto root = root_info();
+    const auto segment = segment_info(number);
+    auto root_file = folder.open(root.name, {f::FileAccess::read_only});
+    auto segment_file = folder.open(segment.name, {f::FileAccess::read_only});
+    auto root_prefix = root_file.read(Offset::zero(), c::fixed_prefix_size());
+    const auto segment_prefix = segment_file.read(Offset::zero(), c::fixed_prefix_size());
+    EXPECT_EQ(m::detail::get(root_prefix, 16, 4), 0x00040000U);
+    EXPECT_EQ(m::detail::get(segment_prefix, 16, 4), 0x00020000U);
+    EXPECT_EQ(root_file.read(root.layout.kind.from, Count::bytes(8)),
+              (b::Bytes{'g', 'y', 'l', 'r', 'o', 'o', 't', '4'}));
+    EXPECT_EQ(segment_file.read(segment.layout.kind.from, Count::bytes(8)),
+              (b::Bytes{'g', 'y', 'l', 's', 'e', 'g', '0', '2'}));
+
+    const auto readers = m::kind_readers();
+    for (const auto old_major : std::array<std::uint8_t, 2>{2, 3}) {
+        root_prefix.at(17) = old_major;
+        const auto probe = c::probe_header(root_prefix, readers.registry());
+        EXPECT_EQ(probe.result.check, c::HeaderCheck::unknown_major);
+    }
+}
+
+TEST_F(MappedDisk, RuntimeRootRefusesVersionOneNumberedSegment) {
+    const auto configured = spec();
+    const auto &handle = configured.naming.handle;
+    const auto number = m::SegmentNumber::first();
+    const c::CommonHeader common{c::FileKind::segment(),
+                                 {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+                                 c::CommonVersion::current(),
+                                 handle.database,
+                                 c::FileId::from_uuid(uuid(100)),
+                                 handle.unit,
+                                 c::FileRole::unit_segment,
+                                 c::Coordinates::segment(configured.set, c::SegmentNumber::of(1)),
+                                 handle.parents,
+                                 {}};
+    c::Catalog<c::CatalogTraits<f::DiskFolders::folder>> catalog(folder, m::kind_readers());
+    const auto created = catalog.create_file(
+        configured.naming, common,
+        m::encode_segment_header(number, configured.tier, configured.capacity),
+        [&](auto &file, const auto &) { file.allocate(configured.capacity.bytes()); });
+    ASSERT_EQ(created.outcome, f::Creation::created);
+    try {
+        static_cast<void>(space->view(number));
+        FAIL() << "Version 1 segment attached to a version 4 root";
+    } catch (const m::DatabaseRefused &error) {
+        EXPECT_EQ(error.reason(), m::Refusal::unsupported_format);
+    }
+}
+
+TEST(MappedRootFormat, RuntimeTreeLayoutUsesWideCheckedFields) {
+    const auto tier = m::Tier::of(1);
+    const auto capacity = m::SegmentSize::standard();
+    const b::TreeLayout layout{.bplus_node_size = (std::uint64_t{1} << 32) + 5,
+                               .radix_node_size = (std::uint64_t{1} << 16) + 33};
+    const auto encoded = m::encode_root_header(tier, capacity, 120, layout);
+    EXPECT_EQ(m::detail::get(encoded, 0), 0x67796c726f6f7434ULL);
+    EXPECT_EQ(m::detail::get(encoded, 144), layout.bplus_node_size);
+    EXPECT_EQ(m::detail::get(encoded, 152), layout.radix_node_size);
+    EXPECT_EQ(m::validate_root_header(encoded, tier, capacity), layout);
+
+    for (const std::size_t at : {144, 152, 160}) {
+        auto damaged = encoded;
+        damaged.at(at) ^= 1;
+        EXPECT_THROW(m::validate_root_header(damaged, tier, capacity), m::DatabaseRefused);
+    }
+    EXPECT_THROW(m::encode_root_header(tier, capacity, 120, {.bplus_node_size = 1}),
+                 m::DatabaseRefused);
+    EXPECT_THROW(m::encode_root_header(tier, m::SegmentSize::smallest(), 120, layout),
+                 m::DatabaseRefused);
+
+    const auto readers = m::kind_readers();
+    EXPECT_NE(readers.registry().find(c::FileKind::root(), c::MajorVersion::of(4)), nullptr);
+    EXPECT_EQ(readers.registry().find(c::FileKind::root(), c::MajorVersion::of(3)), nullptr);
+    EXPECT_NE(readers.registry().find(c::FileKind::segment(), c::MajorVersion::of(2)), nullptr);
+}
+
+TEST_F(MappedDisk, ReopenUsesPersistedRuntimeTreeLayout) {
+    auto configured = spec();
+    configured.set = c::WorkingSetId::from_uuid(uuid(3));
+    configured.tree_layout = {.bplus_node_size = 5, .radix_node_size = 732};
+    {
+        auto working = Space::create_unit(folder, configured);
+        working.record_boot();
+        working.prepare_segment(m::SegmentNumber::first());
+        EXPECT_EQ(working.snapshot().tree_layout(), configured.tree_layout);
+    }
+    const auto known = root_info(configured.set);
+    auto file = folder.open(known.name, {f::FileAccess::read_only});
+    const auto inspected = m::inspect_root(file, known);
+    EXPECT_EQ(inspected.tree_layout(), configured.tree_layout);
+    const auto reopen_spec = inspected.unit_spec(configured.naming);
+    auto reopened = Space::open(folder, reopen_spec);
+    EXPECT_EQ(reopened.snapshot().tree_layout(), configured.tree_layout);
+    auto mismatched = reopen_spec;
+    mismatched.tree_layout.bplus_node_size = 33;
+    EXPECT_THROW(Space::open(folder, mismatched), m::DatabaseRefused);
 }
 
 TEST_F(MappedDisk, PendingHeadAndReplayAnchorRemainInvisibleUntilJournalHookReturns) {

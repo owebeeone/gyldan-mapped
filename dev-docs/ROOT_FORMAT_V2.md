@@ -1,9 +1,18 @@
 # Root format and Shared activation
 
-Root kind major version 3 adds the handle's immutable tree layout to the
-checkpoint format. The numbered segment format is unchanged by this revision.
-The journal header records the same layout so Shared can reconstruct a missing
-working copy.
+Root kind major version 4 governs the runtime-sized tree nodes throughout a
+handle's working copy. Numbered segment envelopes remain version 2.0. On a
+fresh rebuild, Shared supplies the layout for the new root. Journal version
+1.0 records the logical changes independently of the working-copy layout.
+
+The Catalog prefix stores the following big-endian kind versions at byte 16.
+Catalog's own common-header encoding has a separate version at byte 28.
+
+| File | Kind version bytes | Compatibility |
+| --- | --- | --- |
+| Working-copy root | `00 04 00 00` | Root major 4 governs the tree payload layout in the whole working set. Earlier root majors cannot be opened as working copies. |
+| Numbered segment | `00 02 00 00` | Envelope major 2 belongs to the matching root and working-set identity. The envelope version alone does not establish tree payload compatibility. |
+| Journal | `00 01 00 00` | Journal major 1 carries logical changes that can be replayed into a new working set. |
 
 ## Layout and inspection
 
@@ -15,17 +24,20 @@ first generations allocation prefix starts there and its descriptor starts at
 | Absolute offset | Size | Contents |
 | --- | --- | --- |
 | 0 | Catalog-defined | Immutable common identity/version/ancestry bytes and checksum. |
-| After common header | 256 | Root signature, capacity, tier, common-header size and immutable CRC; live epoch/replaced/ready words at kind-relative 32/40/48; boot record at 64. |
+| After common header | 256 | `gylroot4` signature, capacity, tier, common-header size and prefix CRC. Live epoch, replaced and ready words start at kind-relative 32, 40 and 48. The boot record starts at 64 and tree layout at 144. |
 | 512 | 256 | Transaction head A, within the first 4 KiB block. |
 | 1024 | 768 | Lineage record A. |
 | 2048 | 768 | Lineage record B. |
 | 4096 | 256 | Transaction head B, within the second 4 KiB block. |
 | 8192 | Generations-defined | First allocation prefix and published generation descriptor. |
 
-The immutable prefix stores the B+ node capacity and radix width as two
-big-endian 16-bit words at kind-relative offsets 20 and 22. The existing CRC
-covers both words. The root inspector returns them in `RootSnapshot`, and
-`unit_spec(naming)` carries them to the native storage adapter.
+The immutable tree layout stores the B+ node capacity and radix width as
+big-endian 64-bit words at kind-relative offsets 144 and 152. A CRC-32C at
+160 covers those 16 bytes. Bytes 164 through 167 are reserved and zero.
+Both sizes are at least two, subject to representable slot counts and the
+space available for a radix node within a segment. The root inspector
+returns the sizes in `RootSnapshot`, and `unit_spec(naming)` carries them
+to the native storage adapter for all numbered segments in the working copy.
 
 The root common header is bounded to 256 bytes in this version. First-build
 handles have zero or one direct parent, fitting this bound. Enlarging ancestry

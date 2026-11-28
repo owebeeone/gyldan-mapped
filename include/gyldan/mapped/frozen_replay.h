@@ -162,6 +162,9 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
             auto common = cloned_segment         ? cloned_segment->common
                           : found == known.end() ? Space::header(context, false, number)
                                                  : found->second.header;
+            if (common.version.major != segment_format_version.major) {
+                throw DatabaseRefused(Refusal::unsupported_format, number);
+            }
             const auto name = cloned_segment         ? cloned_segment->name
                               : found == known.end() ? Space::name_for(context, false, number)
                                                      : found->second.name;

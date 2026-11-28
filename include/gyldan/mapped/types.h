@@ -15,6 +15,15 @@ using SegmentSize = generations::SegmentSize;
 using GenerationNumber = generations::GenerationNumber;
 using AllocationMark = generations::AllocationMark;
 using Tier = generations::Tier;
+
+inline constexpr bool tree_layout_fits_segment(base::TreeLayout layout,
+                                              SegmentSize capacity) noexcept {
+    // Generations reserves the first 8 KiB when bounding a single allocation.
+    // Each radix branch needs at least one 64-bit stored reference per slot.
+    const auto payload = base::NumberAccess::raw(capacity.bytes()) - 8192;
+    return layout.valid() && layout.radix_node_size <= payload / sizeof(std::uint64_t);
+}
+
 enum class Access { reader, writer, rebuilding };
 enum class Availability { ready, rebuilding };
 enum class Trust { trusted, not_trusted };
@@ -313,5 +322,9 @@ inline constexpr std::size_t replaced_offset = 40;
 inline constexpr std::size_t ready_offset = 48;
 inline constexpr std::size_t boot_offset = 64;
 inline constexpr std::size_t boot_bytes = 80;
+inline constexpr std::size_t root_tree_layout_offset = boot_offset + boot_bytes;
+inline constexpr std::size_t root_tree_layout_values = 16;
+inline constexpr std::size_t root_tree_layout_bytes = 24;
+static_assert(root_tree_layout_offset + root_tree_layout_bytes <= root_header_bytes);
 } // namespace detail
 } // namespace gyldan::mapped

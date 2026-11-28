@@ -10,7 +10,7 @@ authority; no journal/model dependency or implicit writer lock is added.
 | --- | --- |
 | `types.h` | Unit configuration, semantic states, named refusals and seal results. |
 | `segment_header.h` | Canonical segment/root/seal codecs and Catalog kind readers. |
-| `root_codec.h` | Version 2 alternating head and lineage codecs and atomic capture. |
+| `root_codec.h` | Alternating head and lineage codecs and atomic capture. |
 | `address_table.h` | Direct process registry over Files-reserved storage. |
 | `segment_protocol.h` | Substitutable seal ordering over native or buffered images. |
 | `segment_files.h` | Traits, stable open context, files, mapping, admission, jobs and control. |
@@ -129,8 +129,8 @@ from the last transaction's final offset.
 `record_boot`, `mark_rebuilding`, `mark_replaced` require caller writer authority.
 The replaced marker is permanent. Typed inspection, `stage_replay_anchor`,
 `prepare_activation`, `make_candidate_durable`, `mark_replaced_durable`,
-`confirm_predecessor` and nonthrowing `activate` form the version 2 Shared
-handoff. Exact signatures, ordered barriers, token ownership, recovery and
+`confirm_predecessor` and nonthrowing `activate` form the Shared handoff.
+Exact signatures, ordered barriers, token ownership, recovery and
 return cases are specified in [ROOT_FORMAT_V2.md](ROOT_FORMAT_V2.md).
 Legacy `prepare_ready`/`publish_ready` wrap that preparation for first roots;
 they do not bypass predecessor proof.
@@ -156,16 +156,18 @@ generation, reserved word, CRC-32C over its first 40 bytes and reserved word.
 Contents length is `used_end - 4096`. A failed seal CRC means unsealed; a
 CRC-valid impossible extent is damage. Physical EOF always remains capacity.
 
-New data-segment major version 2 adds proposed and final checkpoint evidence
+The data-segment envelope uses version 2.0. It adds proposed and final checkpoint evidence
 after that 80-byte prefix, for a 1760-byte kind header. Its body still starts at
 4096 with full configured physical capacity. See [SEALED_REPLAY.md](SEALED_REPLAY.md).
 
-Root kind major version 2 ends at absolute 8192 and contains a 256-byte static
-prefix, alternating transaction heads in the first two 4 KiB blocks and two
-CRC-protected lineage records. Its exact layout and compatibility policy are
-in [ROOT_FORMAT_V2.md](ROOT_FORMAT_V2.md). The first descriptor is built by
-generations before Catalog publishes the name. Data-segment kind version 1
-remains readable; new data segments use major version 2.
+The version 4.0 root header ends at absolute 8192. It contains the tree
+layout, alternating transaction heads in the first two 4 KiB blocks and
+two CRC-protected lineage records. The root selects the tree payload format
+throughout its working set. Catalog can identify a version 1 numbered-segment
+envelope for inspection. A version 4 root only attaches numbered segments
+with the current major and matching working-set identity. See
+[root layout and compatibility](ROOT_FORMAT_V2.md). Generations builds the
+first descriptor before Catalog publishes the name.
 
 The native address registry covers addresses below 2^48, one entry per 4 MiB
 slice. A 64 KiB static top array names 64 KiB leaves of entries, each covering

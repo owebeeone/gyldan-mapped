@@ -252,7 +252,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     static catalog::CommonHeader header(context *s, bool root, SegmentNumber number) {
         const auto &handle = s->spec.naming.handle;
         return {root ? catalog::FileKind::root() : catalog::FileKind::segment(),
-                {catalog::MajorVersion::of(root ? 3 : 2), catalog::MinorVersion::of(0)},
+                root ? detail::root_format_version : segment_format_version,
                 catalog::CommonVersion::current(),
                 handle.database,
                 catalog::FileId::from_uuid(s->uuids.next()),
@@ -270,7 +270,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         const auto &h = s->spec.naming.handle;
         catalog::CommonHeader common{
             root ? catalog::FileKind::root() : catalog::FileKind::segment(),
-            {catalog::MajorVersion::of(1), catalog::MinorVersion::of(0)},
+            root ? detail::root_format_version : segment_format_version,
             catalog::CommonVersion::current(),
             h.database,
             catalog::FileId::from_uuid(h.unit.uuid()),
@@ -370,6 +370,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             common.role !=
                 (root ? catalog::FileRole::unit_root : catalog::FileRole::unit_segment)) {
             throw DatabaseRefused(Refusal::other_kind, number);
+        }
+        if (!root && common.version.major != segment_format_version.major) {
+            throw DatabaseRefused(Refusal::unsupported_format, number);
         }
         if (!root && common.coordinates.segment_number() !=
                          catalog::SegmentNumber::of(detail::raw(number))) {
@@ -1240,8 +1243,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             if (!segment || detail::raw(extent.end) > segment->registration.capacity) {
                 throw DatabaseRefused(Refusal::damaged, extent.segment);
             }
-            if (segment->common.version.major != catalog::MajorVersion::of(2) ||
-                segment->immutable.load(std::memory_order_acquire)) {
+            if (segment->immutable.load(std::memory_order_acquire)) {
                 continue;
             }
             segment->pending_opened_origin.reset();

@@ -9,7 +9,8 @@ images, frozen-boundary verification and exact physical installation below.
 New data segments use common-header major version 2. Their 1,760-byte kind
 header fits before the body at absolute offset 4,096: the original 80-byte
 segment/seal prefix, a 512-byte proposed allocation origin, then a 1,168-byte
-final certificate. Version 1 remains readable without restart certificates.
+final certificate. Catalog can identify a version 1 envelope without restart
+certificates. A version 4 working copy requires version 2 numbered segments.
 `SegmentHeader::restart_capable` identifies format capability, not a valid seal.
 
 `CheckpointOrigin` binds logical root/incarnation, publication generation and
