@@ -1604,8 +1604,6 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 if (seal) {
                     segment->registration.end.store(detail::raw(seal->used_end),
                                                     std::memory_order_release);
-                }
-                if (seal) {
                     segment->sealed_generation.store(detail::raw(seal->generation),
                                                      std::memory_order_release);
                 }
