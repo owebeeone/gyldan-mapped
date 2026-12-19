@@ -190,6 +190,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
 
   public:
     struct context {
+        // Destroy this owner last, after all lazy segments and descriptors.
+        std::shared_ptr<const void> resource_owner;
         generations::SpaceIdentity identity = generations::SpaceIdentity::fresh();
         Folder folder;
         log::Channel logger;
@@ -735,9 +737,11 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     // The caller selects the active set from Shared's activation metadata.
     // Candidate opens are explicitly rebuilding and cannot be offered as current.
     static SegmentFiles open(Folder folder, UnitSpec spec, Access access = Access::reader,
-                             typename Traits::boot boot = {}, typename Traits::uuids uuids = {}) {
+                             typename Traits::boot boot = {}, typename Traits::uuids uuids = {},
+                             std::shared_ptr<const void> resource_owner = {}) {
         auto s = std::make_shared<context>(std::move(folder), std::move(spec), access,
                                            std::move(boot), std::move(uuids));
+        s->resource_owner = std::move(resource_owner);
         try {
             attach_root(s.get());
         } catch (const files::NotFound &) {
