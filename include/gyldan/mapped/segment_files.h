@@ -48,6 +48,13 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     };
 
   private:
+    // Only a private rebuild with exclusive namespace authority can share this
+    // directory. Each peer still owns independent mappings and holder indexes.
+    struct RebuildDirectory {
+        std::mutex mutex;
+        std::map<std::uint16_t, FileBinding> files;
+    };
+
     enum class JobPhase { none, prepared, queued, working, durable, protection_failed };
 
     struct Segment {
@@ -208,6 +215,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         std::optional<Mapping> root_mapping;
         std::unique_ptr<detail::AddressRegistration> root_registration;
         std::map<std::uint16_t, FileBinding> bindings;
+        std::shared_ptr<RebuildDirectory> rebuild_directory;
         std::vector<Segment *> prepared;
         std::optional<AllocationMark> prepared_frontier;
         bool preparing = false;
@@ -331,7 +339,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     }
 
     static files::FileName existing_name(context *s, bool root, SegmentNumber number) {
-        if (!s->control_only) {
+        if (!s->control_only && !(root && s->rebuild_directory)) {
             refresh_bindings(s);
         }
         const auto found = s->bindings.find(detail::raw(number));
@@ -462,6 +470,33 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         auto *existing = s->slots.segment(number);
         if (existing && existing->mapping) {
             return *existing;
+        }
+        if (s->rebuild_directory &&
+            word(s, detail::ready_offset).load(std::memory_order_acquire) == 0) {
+            const auto key = detail::raw(number);
+            std::optional<FileBinding> binding;
+            {
+                std::lock_guard held(s->rebuild_directory->mutex);
+                const auto &files = s->rebuild_directory->files;
+                if (const auto it = files.find(key); it != files.end()) {
+                    binding = it->second;
+                }
+            }
+            if (binding) {
+                if (auto file = open_bound(s, *binding)) {
+                    s->bindings.insert_or_assign(key, *binding);
+                    return attach_opened(s, number, existing, binding->name, std::move(*file));
+                }
+                // On a rename, rediscover the name but never substitute a different file.
+                refresh_bindings(s);
+                const auto found = s->bindings.find(key);
+                if (found == s->bindings.end() || found->second.physical != binding->physical ||
+                    found->second.file != binding->file) {
+                    throw DatabaseRefused(Refusal::damaged, number);
+                }
+                auto file = s->folder.open(found->second.name, {files::FileAccess::read_only});
+                return attach_opened(s, number, existing, found->second.name, std::move(file));
+            }
         }
         auto name = existing_name(s, false, number);
         auto inspected = s->folder.open(name, {files::FileAccess::read_only});
@@ -786,6 +821,48 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             static_cast<void>(generations::Snapshot<SegmentFiles>::latest(result));
         }
         return result;
+    }
+
+    // The caller owns the unpublished working set and excludes other writers
+    // and namespace changes until activation. Seed once from the admission scan.
+    SegmentFiles private_rebuild_peer() const {
+        auto &source = *state_;
+        std::lock_guard held(source.cold);
+        if (source.access != Access::rebuilding || source.control_only || source.current_replay ||
+            source.spec.initial_availability != Availability::rebuilding ||
+            availability() != Availability::rebuilding) {
+            throw DatabaseRefused(Refusal::rebuilding);
+        }
+        if (!source.rebuild_directory) {
+            auto directory = std::make_shared<RebuildDirectory>();
+            directory->files = source.bindings;
+            source.rebuild_directory = std::move(directory);
+        }
+        auto peer = std::make_shared<context>(source.folder, source.spec, source.access,
+                                              source.boot, source.uuids);
+        peer->resource_owner = source.resource_owner;
+        peer->rebuild_directory = source.rebuild_directory;
+        {
+            std::lock_guard guard(peer->rebuild_directory->mutex);
+            peer->bindings = peer->rebuild_directory->files;
+        }
+        try {
+            attach_root(peer.get());
+            // Reopen a snapshot of the known coordinates. A fallback scan may
+            // replace peer->bindings, so do not iterate it during attachment.
+            std::vector<SegmentNumber> segments;
+            for (const auto &[number, binding] : peer->bindings) {
+                if (number != 0) {
+                    segments.push_back(SegmentNumber::at(number));
+                }
+            }
+            for (auto number : segments) {
+                attach_locked(peer.get(), number);
+            }
+        } catch (const files::NotFound &) {
+            throw DatabaseRefused(Refusal::missing);
+        }
+        return SegmentFiles(std::move(peer));
     }
 
     static SegmentFiles open_control(Folder folder, UnitSpec spec,
@@ -1113,8 +1190,29 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                                     created_identity = file.physical();
                                 });
         try {
-            auto &attached = attach_locked(s, number);
-            admit(attached);
+            if (s->rebuild_directory && availability() == Availability::rebuilding &&
+                created.outcome == files::Creation::created) {
+                const auto key = detail::raw(number);
+                const FileBinding binding{created.name, *created_identity, common.file};
+                // Reserve the entry before admission. Readers cannot see it
+                // until the new file has passed the usual identity/header checks.
+                std::lock_guard held(s->rebuild_directory->mutex);
+                auto &files = s->rebuild_directory->files;
+                if (!files.emplace(key, binding).second) {
+                    throw DatabaseRefused(Refusal::wrong_number, number);
+                }
+                try {
+                    s->bindings.insert_or_assign(key, binding);
+                    auto file = s->folder.open(created.name, {files::FileAccess::read_only});
+                    admit(attach_opened(s, number, nullptr, created.name, std::move(file)));
+                } catch (...) {
+                    files.erase(key);
+                    s->bindings.erase(key);
+                    throw;
+                }
+            } else {
+                admit(attach_locked(s, number));
+            }
         } catch (...) {
             const auto primary = std::current_exception();
             if (created.outcome != files::Creation::created) {

@@ -544,6 +544,53 @@ TEST_F(MappedFailures, PendingSealCanBeQueriedAndTheNextCommitCanPublishDuringFl
     EXPECT_EQ(result.durable_seal->generation, generation);
 }
 
+TEST_F(MappedFailures, PrivateRebuildRetriesAndReaderAttachmentsReuseVerifiedNames) {
+    auto spec = settings();
+    spec.initial_availability = m::Availability::rebuilding;
+    auto owner = Space::create_unit(folder, spec);
+    owner.record_boot();
+    auto reader = Space::open(folder, spec, m::Access::rebuilding);
+    const auto before = ObservedFolder::scans.load();
+    for (std::uint16_t n = 1; n <= 4; ++n) {
+        const auto number = m::SegmentNumber::at(n);
+        auto writer = reader.private_rebuild_peer();
+        writer.prepare_through(number);
+        EXPECT_NE(writer.context_handle(), reader.context_handle());
+        EXPECT_TRUE(reader.view(number).is_known());
+    }
+    EXPECT_EQ(ObservedFolder::scans.load(), before);
+    auto retry = reader.private_rebuild_peer();
+    EXPECT_EQ(retry.state(m::SegmentNumber::at(4)), m::MappingState::mapped);
+    EXPECT_EQ(ObservedFolder::scans.load(), before);
+}
+
+TEST_F(MappedFailures, PrivateRebuildFailureCanRetryButCannotSubstituteACopy) {
+    auto spec = settings();
+    spec.initial_availability = m::Availability::rebuilding;
+    auto owner = Space::create_unit(folder, spec);
+    owner.record_boot();
+    const auto first = m::SegmentNumber::at(1);
+    {
+        auto writer = owner.private_rebuild_peer();
+        ObservedMapping::fail = true;
+        EXPECT_THROW(writer.prepare_segment(first), f::CreationFailed);
+        ObservedMapping::fail = false;
+        writer.prepare_segment(first);
+    }
+    const auto file = segment_path(first);
+    const auto moved = path / "moved.bin";
+    std::filesystem::rename(file, moved);
+    EXPECT_TRUE(owner.private_rebuild_peer().view(first).is_known());
+    std::filesystem::copy_file(moved, file);
+    std::filesystem::remove(moved);
+    EXPECT_THROW(owner.private_rebuild_peer(), m::DatabaseRefused);
+}
+
+TEST_F(MappedFailures, CurrentSpacesCannotStartAPrivateRebuildDirectory) {
+    auto space = Space::create_unit(folder, settings());
+    EXPECT_THROW(space.private_rebuild_peer(), m::DatabaseRefused);
+}
+
 TEST_F(MappedFailures, OpenScansOnceForItsRootAndOnceForAllListedSegments) {
     const auto spec = settings();
     auto space = Space::create_unit(folder, spec);

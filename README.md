@@ -41,6 +41,14 @@ retained snapshots remain readable. Ordinary rollback before protection retains
 the existing files and reuses the original allocation sequence.
 
 Use `initial_availability = Availability::rebuilding` for replacement candidates.
+While Shared holds exclusive authority over an unpublished working set,
+`private_rebuild_peer()` can reopen a fresh mapping from the admitted directory.
+Peers share file names and identities for this set only. Each new segment joins
+the directory after successful attachment. Peers check physical identity and
+header file ID on open and repeat discovery if a segment name changes. An
+aborted writer's mappings and allocation indexes stay private. Ordinary opens
+and attachments after activation use catalog discovery as before.
+
 Shared prepares the complete generation and change, validates its selected set
 and records the boot. `prepare_activation` freezes the exact final head;
 `make_candidate_durable` syncs its payload and activation intent while unready.
