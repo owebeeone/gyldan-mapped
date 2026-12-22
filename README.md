@@ -49,6 +49,16 @@ header file ID on open and repeat discovery if a segment name changes. An
 aborted writer's mappings and allocation indexes stay private. Ordinary opens
 and attachments after activation use catalog discovery as before.
 
+During a normal retry under the same unit-writer authority, Shared can use
+`writer_retry_peer()` to seed a fresh context with validated file bindings.
+The namespace names (including staging entries) are checked before and after
+attachment; every reused root and segment still checks its physical identity
+and header file ID. Changed names trigger full discovery, which must recover
+the same files rather than substitute copies. Newly created segments join the
+validated namespace only after successful attachment. Mappings, address
+registrations, allocation indexes and holder state are never copied from the
+abandoned candidate. Cold opens continue to discover the catalog normally.
+
 Shared prepares the complete generation and change, validates its selected set
 and records the boot. `prepare_activation` freezes the exact final head;
 `make_candidate_durable` syncs its payload and activation intent while unready.

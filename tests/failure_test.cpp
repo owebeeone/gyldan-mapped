@@ -125,15 +125,15 @@ struct ObservedFolder : f::DiskFolders::folder {
     inline static std::atomic<unsigned> scans{0};
     inline static thread_local const std::function<void()> *after_scan = nullptr;
 
-    // Each Catalog scan lists the folder's entries once.
+    // Name-only validation can list without opening every catalog file.
     std::vector<f::FileName> entries() const {
-        ++scans;
         return Base::entries();
     }
 
     // A Catalog scan ends by pruning expired identities, after it has observed every entry
     // and before its caller sees the inventory.
     void prune_expired_identities() const {
+        ++scans;
         Base::prune_expired_identities();
         if (after_scan) {
             (*after_scan)();
@@ -589,6 +589,119 @@ TEST_F(MappedFailures, PrivateRebuildFailureCanRetryButCannotSubstituteACopy) {
 TEST_F(MappedFailures, CurrentSpacesCannotStartAPrivateRebuildDirectory) {
     auto space = Space::create_unit(folder, settings());
     EXPECT_THROW(space.private_rebuild_peer(), m::DatabaseRefused);
+}
+
+TEST_F(MappedFailures, WriterRetryReusesBindingsButHasIndependentMappingsAndIndexes) {
+    const auto spec = settings();
+    auto source = Space::create_unit(folder, spec);
+    source.record_boot();
+    source.prepare_through(m::SegmentNumber::at(3));
+    const auto before = ObservedFolder::scans.load();
+    auto retry = source.writer_retry_peer();
+    EXPECT_NE(retry.context_handle(), source.context_handle());
+    EXPECT_EQ(ObservedFolder::scans.load(), before);
+    retry.prepare_segment(m::SegmentNumber::at(4));
+    const auto prepared = ObservedFolder::scans.load();
+    auto next = retry.writer_retry_peer();
+    EXPECT_NE(next.context_handle(), retry.context_handle());
+    EXPECT_TRUE(next.view(m::SegmentNumber::at(4)).is_known());
+    EXPECT_EQ(ObservedFolder::scans.load(), prepared);
+}
+
+TEST_F(MappedFailures, WriterRetryRefreshesRenamedBindingsWithoutSubstitutingACopy) {
+    const auto spec = settings();
+    auto source = Space::create_unit(folder, spec);
+    source.record_boot();
+    source.prepare_segment(m::SegmentNumber::first());
+    const auto original = segment_path(m::SegmentNumber::first());
+    const auto moved = path / "renamed.bin";
+    std::filesystem::rename(original, moved);
+    auto retry = source.writer_retry_peer();
+    EXPECT_TRUE(retry.view(m::SegmentNumber::first()).is_known());
+    const auto replacement = path / "replacement.bin";
+    std::filesystem::copy_file(moved, replacement);
+    std::filesystem::remove(moved);
+    std::filesystem::rename(replacement, moved);
+    EXPECT_THROW(retry.writer_retry_peer(), m::DatabaseRefused);
+}
+
+TEST_F(MappedFailures, WriterRetryRefreshesARootRenameButRefusesAReplacement) {
+    const auto spec = settings();
+    auto source = Space::create_unit(folder, spec);
+    source.record_boot();
+    const auto original = path / source.context_handle()->bindings.at(0).name.native();
+    const auto moved = path / "root-renamed.bin";
+    std::filesystem::rename(original, moved);
+    auto retry = source.writer_retry_peer();
+    EXPECT_NE(retry.context_handle(), source.context_handle());
+    const auto replacement = path / "replacement.bin";
+    std::filesystem::copy_file(moved, replacement);
+    std::filesystem::remove(moved);
+    std::filesystem::rename(replacement, moved);
+    EXPECT_THROW(retry.writer_retry_peer(), m::DatabaseRefused);
+}
+
+TEST_F(MappedFailures, WriterRetryRefreshesNamesSwappedAfterNamespaceValidation) {
+    const auto spec = settings();
+    auto source = Space::create_unit(folder, spec);
+    source.record_boot();
+    source.prepare_through(m::SegmentNumber::at(3));
+    const auto second = segment_path(m::SegmentNumber::at(2));
+    const auto third = segment_path(m::SegmentNumber::at(3));
+    const auto root = source.context_handle()->root_file->physical();
+    bool swapped = false;
+    const std::function<void(const ObservedFile &)> exchange = [&](const auto &file) {
+        if (file.physical() == root) {
+            ObservedFile::after_length = nullptr;
+            const auto held = path / "held.bin";
+            std::filesystem::rename(second, held);
+            std::filesystem::rename(third, second);
+            std::filesystem::rename(held, third);
+            swapped = true;
+        }
+    };
+    ObservedFile::after_length = &exchange;
+    auto retry = source.writer_retry_peer();
+    EXPECT_TRUE(swapped);
+    EXPECT_EQ(retry.context_handle()->bindings.at(2).name.native(), third.filename());
+    EXPECT_EQ(retry.context_handle()->bindings.at(3).name.native(), second.filename());
+}
+
+TEST_F(MappedFailures, WriterRetryRefusesANewDuplicateAndAReaderCannotRetryAsWriter) {
+    const auto spec = settings();
+    auto source = Space::create_unit(folder, spec);
+    source.record_boot();
+    source.prepare_segment(m::SegmentNumber::first());
+    auto reader = Space::open(folder, spec);
+    EXPECT_THROW(reader.writer_retry_peer(), m::DatabaseRefused);
+    const auto original = segment_path(m::SegmentNumber::first());
+    std::filesystem::copy_file(original, path / "duplicate.bin");
+    EXPECT_THROW(source.writer_retry_peer(), m::DatabaseRefused);
+}
+
+TEST_F(MappedFailures, ReaderReusesDiscoveryOnlyWhileTheNamespaceIsStable) {
+    const auto spec = settings();
+    auto space = Space::create_unit(folder, spec);
+    space.record_boot();
+    space.prepare_through(m::SegmentNumber::at(3));
+    const auto listed = segment_path(m::SegmentNumber::at(2));
+    const auto names = m::NamespaceNames::capture(folder);
+    c::Catalog<c::CatalogTraits<ObservedFolder>> catalog(folder, m::kind_readers());
+    const auto inventory = catalog.scan();
+    const m::ReadInventory observed{names, inventory};
+    const auto before = ObservedFolder::scans.load();
+    {
+        auto reader = Space::open(folder, spec, m::Access::reader, {}, {}, {}, &observed);
+        EXPECT_TRUE(reader.view(m::SegmentNumber::at(2)).is_known());
+        EXPECT_EQ(ObservedFolder::scans.load(), before);
+    }
+    std::filesystem::rename(listed, path / "moved.bin");
+    auto renamed = Space::open(folder, spec, m::Access::reader, {}, {}, {}, &observed);
+    EXPECT_TRUE(renamed.view(m::SegmentNumber::at(2)).is_known());
+    EXPECT_GT(ObservedFolder::scans.load(), before);
+    std::filesystem::copy_file(path / "moved.bin", path / "duplicate.bin");
+    EXPECT_THROW(Space::open(folder, spec, m::Access::reader, {}, {}, {}, &observed),
+                 m::DatabaseRefused);
 }
 
 TEST_F(MappedFailures, OpenScansOnceForItsRootAndOnceForAllListedSegments) {

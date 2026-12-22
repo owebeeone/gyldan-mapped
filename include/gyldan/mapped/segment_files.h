@@ -22,6 +22,33 @@ struct MappedTraits {
     using uuids = Uuids;
 };
 
+struct NamespaceNames {
+    std::vector<files::FileName> files;
+    std::vector<std::filesystem::path> temporary;
+
+    friend bool operator==(const NamespaceNames &, const NamespaceNames &) = default;
+
+    template <class Folder>
+    static NamespaceNames capture(const Folder &folder) {
+        NamespaceNames names{folder.entries(), {}};
+        for (const auto &leftover : folder.leftovers()) {
+            names.temporary.push_back(leftover.temporary.native());
+        }
+        std::ranges::sort(names.files, [](const auto &left, const auto &right) {
+            return left.native().native() < right.native().native();
+        });
+        std::ranges::sort(names.temporary);
+        return names;
+    }
+
+};
+
+// Borrowed only for one read-only admission. Never stored in a mapping or session.
+struct ReadInventory {
+    const NamespaceNames &before;
+    const catalog::Inventory &inventory;
+};
+
 template <class Traits = MappedTraits<>> class SegmentFiles {
     friend class FrozenReplay<Traits>;
     friend class PhysicalRecovery<Traits>;
@@ -215,6 +242,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         std::optional<Mapping> root_mapping;
         std::unique_ptr<detail::AddressRegistration> root_registration;
         std::map<std::uint16_t, FileBinding> bindings;
+        std::optional<NamespaceNames> binding_namespace;
+        bool binding_seed = false;
         std::shared_ptr<RebuildDirectory> rebuild_directory;
         std::vector<Segment *> prepared;
         std::optional<AllocationMark> prepared_frontier;
@@ -333,13 +362,22 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         return bindings;
     }
 
+    static NamespaceNames namespace_names(context *s) {
+        return NamespaceNames::capture(s->folder);
+    }
+
     static void refresh_bindings(context *s) {
+        auto names = namespace_names(s);
+        s->binding_namespace.reset();
         Catalog catalog(s->folder, kind_readers());
         s->bindings = build_bindings(s, catalog.scan());
+        if (names == namespace_names(s)) {
+            s->binding_namespace = std::move(names);
+        }
     }
 
     static files::FileName existing_name(context *s, bool root, SegmentNumber number) {
-        if (!s->control_only && !(root && s->rebuild_directory)) {
+        if (!s->control_only && !s->binding_seed && !(root && s->rebuild_directory)) {
             refresh_bindings(s);
         }
         const auto found = s->bindings.find(detail::raw(number));
@@ -706,8 +744,8 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         if (common_size > detail::root_common_limit) {
             throw DatabaseRefused(Refusal::unsupported_format);
         }
-        auto kind = encode_root_header(s->spec.tier, s->spec.capacity, common_size,
-                                       s->spec.tree_layout);
+        auto kind =
+            encode_root_header(s->spec.tier, s->spec.capacity, common_size, s->spec.tree_layout);
         kind.resize(static_cast<std::size_t>(detail::root_first_object) - common_size, 0);
         if (s->spec.initial_availability == Availability::rebuilding) {
             detail::put(kind, detail::ready_offset, 0);
@@ -773,10 +811,19 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     // Candidate opens are explicitly rebuilding and cannot be offered as current.
     static SegmentFiles open(Folder folder, UnitSpec spec, Access access = Access::reader,
                              typename Traits::boot boot = {}, typename Traits::uuids uuids = {},
-                             std::shared_ptr<const void> resource_owner = {}) {
+                             std::shared_ptr<const void> resource_owner = {},
+                             const ReadInventory *observed = nullptr) {
         auto s = std::make_shared<context>(std::move(folder), std::move(spec), access,
                                            std::move(boot), std::move(uuids));
         s->resource_owner = std::move(resource_owner);
+        // Seed only from this admission's inspection. A concurrent rename or
+        // rotation takes the regular discovery path. Physical IDs and headers
+        // are still verified by attach_root and attach_listed.
+        if (observed && access == Access::reader &&
+            observed->before == namespace_names(s.get())) {
+            s->bindings = build_bindings(s.get(), observed->inventory);
+            s->binding_seed = s->bindings.contains(0);
+        }
         try {
             attach_root(s.get());
         } catch (const files::NotFound &) {
@@ -792,10 +839,11 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             // attachment. A seal worker can protect any older segment.
             writer_mark = generations::Snapshot<SegmentFiles>::latest(result).allocation_mark();
         }
+        bool bound = s->binding_seed && observed->before == namespace_names(s.get());
+        s->binding_seed = false;
         Catalog catalog(s->folder, kind_readers());
-        const auto inventory = catalog.scan();
-        // The listed segments attach by the names this inventory observed, without a scan each.
-        bool bound = false;
+        std::optional<catalog::Inventory> fresh;
+        const auto &inventory = bound ? observed->inventory : fresh.emplace(catalog.scan());
         if (const auto *database = inventory.database(s->spec.naming.handle.database)) {
             for (const auto &item : database->files()) {
                 if (item.header.unit != s->spec.naming.handle.unit ||
@@ -821,6 +869,68 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             static_cast<void>(generations::Snapshot<SegmentFiles>::latest(result));
         }
         return result;
+    }
+
+    // The caller retains the same unit-writer authority across abandonment and
+    // retry. Namespace validation and every bound physical/header identity stay
+    // mandatory; none of the abandoned context's mutable indexes is copied.
+    SegmentFiles writer_retry_peer() const {
+        auto &source = *state_;
+        if (source.access != Access::writer || source.control_only || source.current_replay) {
+            throw DatabaseRefused(Refusal::read_only);
+        }
+        check_writer_current(&source);
+        auto peer = std::make_shared<context>(source.folder, source.spec, Access::writer,
+                                              source.boot, source.uuids);
+        peer->resource_owner = source.resource_owner;
+        {
+            std::lock_guard held(source.cold);
+            peer->bindings = source.bindings;
+            peer->binding_namespace = source.binding_namespace;
+        }
+        const auto expected = peer->bindings;
+        const auto rediscover = [&] {
+            auto fresh = open(source.folder, source.spec, Access::writer, source.boot, source.uuids,
+                              source.resource_owner);
+            for (const auto &[number, binding] : expected) {
+                const auto found = fresh.state_->bindings.find(number);
+                if (found == fresh.state_->bindings.end() ||
+                    found->second.physical != binding.physical ||
+                    found->second.file != binding.file) {
+                    throw DatabaseRefused(Refusal::damaged);
+                }
+            }
+            return fresh;
+        };
+        if (!peer->binding_namespace || !peer->bindings.contains(0) ||
+            *peer->binding_namespace != namespace_names(peer.get())) {
+            return rediscover();
+        }
+        // Only the verified names are shared. Fresh mappings, address registration,
+        // allocation indexes and holder state cannot retain an abandoned candidate.
+        peer->binding_seed = true;
+        try {
+            attach_root(peer.get());
+            SegmentFiles result(peer);
+            const auto mark = generations::Snapshot<SegmentFiles>::latest(result).allocation_mark();
+            peer->frontier.store(detail::raw(mark.segment()), std::memory_order_release);
+            for (const auto &[number, binding] : expected) {
+                if (number != 0 && !peer->slots.segment(SegmentNumber::at(number))) {
+                    attach_locked(peer.get(), SegmentNumber::at(number));
+                }
+            }
+            peer->binding_seed = false;
+            if (*peer->binding_namespace != namespace_names(peer.get())) {
+                return rediscover();
+            }
+            check_writer_current(peer.get());
+            result.refresh_seals(mark);
+            return result;
+        } catch (const files::NotFound &) {
+            return rediscover();
+        } catch (const DatabaseRefused &) {
+            return rediscover();
+        }
     }
 
     // The caller owns the unpublished working set and excludes other writers
@@ -1209,6 +1319,21 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                     files.erase(key);
                     s->bindings.erase(key);
                     throw;
+                }
+            } else if (created.outcome == files::Creation::created && s->binding_namespace) {
+                auto expected = *s->binding_namespace;
+                expected.files.push_back(created.name);
+                std::ranges::sort(expected.files, [](const auto &left, const auto &right) {
+                    return left.native().native() < right.native().native();
+                });
+                if (expected == namespace_names(s)) {
+                    const FileBinding binding{created.name, *created_identity, common.file};
+                    s->bindings.insert_or_assign(detail::raw(number), binding);
+                    auto file = s->folder.open(created.name, {files::FileAccess::read_only});
+                    admit(attach_opened(s, number, nullptr, created.name, std::move(file)));
+                    s->binding_namespace = std::move(expected);
+                } else {
+                    admit(attach_locked(s, number));
                 }
             } else {
                 admit(attach_locked(s, number));

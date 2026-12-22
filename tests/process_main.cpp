@@ -139,9 +139,10 @@ int main(int argc, char **argv) {
         if (mode.starts_with("seal-")) {
             return seal_process(folder, mode);
         }
-        if (mode == "create" || mode.starts_with("race-create")) {
+        const bool racing = mode == "race-create-a" || mode == "race-create-b";
+        if (mode == "create" || racing) {
             const auto racer = mode.ends_with("-a") ? "a" : "b";
-            if (mode.starts_with("race-create")) {
+            if (racing) {
                 signal(folder, std::string("ready-") + racer);
                 const auto other = mode.ends_with("-a") ? "ready-b" : "ready-a";
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -156,12 +157,11 @@ int main(int argc, char **argv) {
                 auto space = Space::create_unit(folder, spec());
                 space.record_boot();
                 space.prepare_through(m::SegmentNumber::at(4));
-                if (mode.starts_with("race-create")) {
+                if (racing) {
                     signal(folder, std::string("winner-") + racer);
                 }
             } catch (const m::DatabaseRefused &error) {
-                if (!mode.starts_with("race-create") ||
-                    error.reason() != m::Refusal::already_there) {
+                if (!racing || error.reason() != m::Refusal::already_there) {
                     throw;
                 }
                 signal(folder, std::string("loser-") + racer);
@@ -274,6 +274,10 @@ int main(int argc, char **argv) {
             return 0;
         }
         return 3;
+    } catch (const m::DatabaseRefused &error) {
+        std::cerr << argv[1] << ": " << error.what() << " (reason "
+                  << static_cast<int>(error.reason()) << ")\n";
+        return 20;
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 20;
