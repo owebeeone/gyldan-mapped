@@ -107,7 +107,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         std::optional<CheckpointOrigin> sealing_origin;
         std::optional<CheckpointOrigin> pending_opened_origin;
         std::optional<CheckpointOrigin> pending_sealing_origin;
-        generations::AllocationIndex allocations;
+        std::optional<generations::AllocationIndex> allocations;
 
         Segment(context *state, File opened, Mapping mapped, catalog::CommonHeader header,
                 catalog::HeaderLayout positions, files::FileName path, SegmentNumber number,
@@ -594,6 +594,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             throw DatabaseRefused(Refusal::wrong_length, number);
         }
         const bool immutable = kind.seal.has_value() ||
+                               (existing && existing->immutable.load(std::memory_order_acquire)) ||
                                detail::raw(number) < s->frontier.load(std::memory_order_acquire);
         const bool can_write = s->access != Access::reader && !immutable;
         const auto physical = inspected.physical();
@@ -616,20 +617,27 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             can_write ? files::MappingAccess::read_write : files::MappingAccess::read_only,
             files::AddressLimit::below(reinterpret_cast<const void *>(detail::address_end)));
         if (existing) {
+            existing->allocations.emplace(kind.capacity.bytes());
             existing->file = std::move(file);
             existing->mapping.emplace(std::move(mapping));
             existing->physically_mapped.store(true, std::memory_order_release);
             existing->registration.base = existing->mapping->base();
+            auto end = detail::raw(kind.capacity);
             {
                 std::lock_guard seal_guard(existing->seal_mutex);
                 existing->seal = kind.seal;
+                // A prepared extent is already frozen. The head or its
+                // durable seal may still be pending on first reattachment.
+                if (existing->pending) {
+                    end = detail::raw(existing->pending->used_end);
+                }
             }
             if (kind.seal) {
                 existing->sealed_generation.store(detail::raw(kind.seal->generation),
                                                   std::memory_order_release);
             }
             existing->registration.end.store(kind.seal ? detail::raw(kind.seal->used_end)
-                                                       : detail::raw(kind.capacity),
+                                                       : end,
                                              std::memory_order_release);
             return *existing;
         }
@@ -1238,7 +1246,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         }
         segment->mapping.reset();
         segment->physically_mapped.store(false, std::memory_order_release);
-        segment->allocations.clear();
+        segment->allocations.reset();
     }
 
     generations::SegmentView create_segment(SegmentNumber number, base::ByteCount size) {
@@ -1421,7 +1429,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                                     base::ByteCount bytes,
                                     generations::AllocationMetadata *header) {
         auto *segment = s->slots.segment(number);
-        segment->allocations.insert(offset, bytes, header);
+        segment->allocations->insert(offset, bytes, header);
         if constexpr (requires { Traits::observe_allocation(number, offset, bytes); }) {
             static_assert(noexcept(Traits::observe_allocation(number, offset, bytes)));
             Traits::observe_allocation(number, offset, bytes);
@@ -1435,7 +1443,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         }
         auto segment_view = view(s, number);
         auto *segment = s->slots.segment(number);
-        return segment->allocations.find(segment_view, offset);
+        return segment->allocations->find(segment_view, offset);
     }
 
     static void begin_generation(context *s, const generations::Checkpoint &previous) {
@@ -1527,6 +1535,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         s->prepared.reserve(extents.size());
         s->prepared_frontier = frontier;
         for (auto extent : extents) {
+            // Serialize the transition with a cold reader attaching a new
+            // mapping. A detached extent has no writable address to revoke.
+            std::lock_guard guard(s->cold);
             auto *segment = s->slots.segment(extent.segment);
             if (!segment || detail::raw(extent.used_end) < detail::first_object ||
                 detail::raw(extent.used_end) > segment->registration.capacity) {
@@ -1537,7 +1548,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 continue;
             }
             s->preparing = true;
-            segment->mapping->make_read_only();
+            if (segment->mapping) {
+                segment->mapping->make_read_only();
+            }
             segment->pending = SealRecord{extent.used_end, base::Crc32c::of({}), generation};
             segment->sealed_generation.store(detail::raw(generation), std::memory_order_release);
             segment->registration.end.store(detail::raw(extent.used_end),

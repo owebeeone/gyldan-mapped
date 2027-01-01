@@ -708,6 +708,30 @@ TEST_F(MappedDisk, PublicationFreezesExactExtentAndWorkerSeals) {
     EXPECT_EQ(reader.view(m::SegmentNumber::first()).end(), frozen);
 }
 
+TEST_F(MappedDisk, ColdPublicationPreservesPendingExtentThroughRemaps) {
+    const auto number = m::SegmentNumber::first();
+    space->prepare_through(number.next());
+    g::HeapLock::Name name;
+    g::Writer<Space> writer(*space, name, spec().capacity);
+    auto tx = writer.begin();
+    tx.allocate(Count::bytes(50000), b::Alignment::word());
+    const auto frozen = tx.mark().next_free();
+    tx.allocate(Count::bytes(50000), b::Alignment::word());
+    space->unmap(number);
+    tx.publish([&] {
+        EXPECT_EQ(space->state(number), m::MappingState::not_mapped);
+        EXPECT_EQ(space->view(number).end(), frozen);
+        EXPECT_EQ(space->context_handle()->slots.segment(number)->mapping->access(),
+                  f::MappingAccess::read_only);
+        space->unmap(number);
+    });
+    EXPECT_EQ(space->view(number).end(), frozen);
+    space->unmap(number);
+    EXPECT_EQ(space->seal_next().progress, m::SealProgress::completed);
+    EXPECT_EQ(space->view(number).end(), frozen);
+    EXPECT_EQ(space->check_seal(number), m::SealCheck::matches);
+}
+
 TEST_F(MappedDisk, ReadinessAndReplacementDoNotRebindRetainedSnapshot) {
     auto reader = Space::open(folder, spec());
     auto retained = g::Snapshot<Space>::latest(reader);

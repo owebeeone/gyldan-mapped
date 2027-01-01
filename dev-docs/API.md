@@ -47,7 +47,10 @@ decide whether rebuilding is required before serving current data.
 
 `view(number)` admits or attaches a target. `state(number)` only observes physical
 mapping. `unmap(number)` requires caller quiescence and keeps number/FileId/physical
-identity binding. Runtime coordinate pointers remain valid across remapping;
+identity binding. Detach releases the allocation bitmap. Remapping rebuilds
+it on demand. A detached frozen extent needs no writable mapping at
+publication. Reattachment observes its read-only state and exact used end
+even between preparation and durable sealing. Runtime coordinate pointers remain valid across remapping;
 raw addresses and references do not. `database()`, `unit()` and `standing()`
 report identity and replacement status. `pin()` privately retains backing for
 captured snapshots.
