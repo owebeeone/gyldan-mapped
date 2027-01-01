@@ -759,6 +759,17 @@ TEST_F(MappedFailures, PrivateActivationRechecksEachColdSealedBodyAndKeepsItDeta
     EXPECT_EQ(space.activate(std::move(token)), Space::Activation::ready);
     verify_cold();
     EXPECT_EQ(space.check_seal(first), m::SealCheck::matches);
+    auto reader = Space::open_windowed_reader(folder, spec);
+    const auto second = first.next();
+    EXPECT_EQ(reader.snapshot().head(), head);
+    EXPECT_EQ(reader.state(second), m::MappingState::not_mapped);
+    EXPECT_FALSE(reader.context_handle()->slots.segment(second)->file);
+    EXPECT_TRUE(reader.view(second).is_known());
+    EXPECT_EQ(reader.check_seal(second), m::SealCheck::matches);
+    reader.unmap(second);
+    EXPECT_FALSE(reader.context_handle()->slots.segment(second)->file);
+    EXPECT_TRUE(reader.view(second).is_known());
+    EXPECT_EQ(reader.snapshot().head(), head);
 }
 
 TEST_F(MappedFailures, WriterRetryReusesBindingsButHasIndependentMappingsAndIndexes) {

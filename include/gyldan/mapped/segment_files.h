@@ -247,6 +247,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         std::map<std::uint16_t, FileBinding> bindings;
         std::optional<NamespaceNames> binding_namespace;
         bool binding_seed = false;
+        bool windowed_reader = false;
         std::shared_ptr<RebuildDirectory> rebuild_directory;
         std::vector<Segment *> prepared;
         std::optional<AllocationMark> prepared_frontier;
@@ -824,8 +825,29 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                              typename Traits::boot boot = {}, typename Traits::uuids uuids = {},
                              std::shared_ptr<const void> resource_owner = {},
                              const ReadInventory *observed = nullptr) {
+        return open_set(std::move(folder), std::move(spec), access, std::move(boot),
+                        std::move(uuids), std::move(resource_owner), observed, false);
+    }
+
+    // Isolated, read-only alternative for a quiescent working set. Check the
+    // same physical inventory as ordinary open. Release each body mapping
+    // while it is still private and before loading the selected snapshot.
+    static SegmentFiles open_windowed_reader(Folder folder, UnitSpec spec,
+                                              typename Traits::boot boot = {},
+                                              typename Traits::uuids uuids = {},
+                                              std::shared_ptr<const void> resource_owner = {}) {
+        return open_set(std::move(folder), std::move(spec), Access::reader, std::move(boot),
+                        std::move(uuids), std::move(resource_owner), nullptr, true);
+    }
+
+  private:
+    static SegmentFiles open_set(Folder folder, UnitSpec spec, Access access,
+                                 typename Traits::boot boot, typename Traits::uuids uuids,
+                                 std::shared_ptr<const void> resource_owner,
+                                 const ReadInventory *observed, bool release_mappings) {
         auto s = std::make_shared<context>(std::move(folder), std::move(spec), access,
                                            std::move(boot), std::move(uuids));
+        s->windowed_reader = release_mappings;
         s->resource_owner = std::move(resource_owner);
         // Seed only from this admission's inspection. A concurrent rename or
         // rotation takes the regular discovery path. Physical IDs and headers
@@ -866,9 +888,12 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 if (!number || detail::raw(*number) == 0 || detail::raw(*number) > 65535) {
                     throw DatabaseRefused(Refusal::wrong_number);
                 }
-                attach_listed(s.get(),
-                              SegmentNumber::at(static_cast<std::uint16_t>(detail::raw(*number))),
-                              inventory, bound);
+                const auto member =
+                    SegmentNumber::at(static_cast<std::uint16_t>(detail::raw(*number)));
+                attach_listed(s.get(), member, inventory, bound);
+                if (release_mappings) {
+                    result.unmap(member);
+                }
             }
         }
         if (access != Access::rebuilding) {
@@ -882,6 +907,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         return result;
     }
 
+  public:
     // The caller retains the same unit-writer authority across abandonment and
     // retry. Namespace validation and every bound physical/header identity stay
     // mandatory; none of the abandoned context's mutable indexes is copied.
@@ -1265,7 +1291,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         segment->mapping.reset();
         segment->physically_mapped.store(false, std::memory_order_release);
         segment->allocations.reset();
-        if (release_file) {
+        if (release_file || s->windowed_reader) {
             segment->file.reset();
         }
     }

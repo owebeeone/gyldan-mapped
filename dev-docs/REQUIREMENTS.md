@@ -117,6 +117,13 @@ journals.
   existing valid mappings and permits retry unless the file is actually
   damaged, replaced or otherwise refused. Attachment retains the caller's
   captured generation; it does not advance a snapshot.
+  An explicit windowed reader under caller-provided namespace quiescence
+  may perform MAP-5 unmap immediately after each successful physical
+  mapping, before exposing the handle. It must inspect the same full
+  working set, retain identity bindings and satisfy the same admission
+  rules on reattachment. This mode releases files on unmap and requires
+  a stable namespace for the reader lifetime. Ordinary opens keep all
+  initial mappings.
 - **MAP-16.** Segment files are created through gyldan-catalog, so a segment
   never exists under its name half written. The catalogue gives every
   creator of one segment the same name (CAT-54 there); gyldan-mapped tells

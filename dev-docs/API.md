@@ -45,6 +45,17 @@ current opens and snapshot captures refuse rebuilding/replaced controls.
 Untrusted boot metadata remains observable through `trust()`; Shared must
 decide whether rebuilding is required before serving current data.
 
+For a quiescent working set, `open_windowed_reader(folder, spec)` is an
+opt-in reader that performs normal inventory and physical mapping checks,
+then explicitly unmaps each listed data segment immediately while the
+context is still private. Snapshot validation may attach segments again.
+Misses use the usual identity and first-use checks. The caller maintains
+namespace stability throughout this reader's lifetime. Each unmap in
+this mode releases the associated segment file as well as the mapping.
+The inventory, per-segment slots and bindings still cost resources.
+Subsequent reads need their own quiescent eviction policy.
+Ordinary `open` retains its eager behavior.
+
 `view(number)` admits or attaches a target. `state(number)` only observes physical
 mapping. `unmap(number)` requires caller quiescence and keeps number/FileId/physical
 identity binding. Detach releases the allocation bitmap. Remapping rebuilds
