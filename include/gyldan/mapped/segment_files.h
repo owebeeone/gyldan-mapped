@@ -85,7 +85,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
     enum class JobPhase { none, prepared, queued, working, durable, protection_failed };
 
     struct Segment {
-        File file;
+        std::optional<File> file;
         std::optional<Mapping> mapping;
         catalog::CommonHeader common;
         catalog::HeaderLayout layout;
@@ -113,7 +113,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 catalog::HeaderLayout positions, files::FileName path, SegmentNumber number,
                 std::uint64_t capacity, std::optional<SealRecord> closed)
             : file(std::move(opened)), mapping(std::move(mapped)), common(std::move(header)),
-              layout(positions), name(std::move(path)), physical(file.physical()),
+              layout(positions), name(std::move(path)), physical(file->physical()),
               registration{state,    &binding_tag_,
                            number,   mapping->base(),
                            capacity, closed ? detail::raw(closed->used_end) : capacity},
@@ -660,7 +660,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         auto *owner = static_cast<context *>(segment.registration.context);
         owner->slots.reserve(segment.registration.number);
         auto fresh_seal =
-            read_seal(segment.file.read(segment.layout.kind.from +
+            read_seal(segment.file->read(segment.layout.kind.from +
                                             base::ByteCount::bytes(detail::seal_offset),
                                         base::ByteCount::bytes(detail::seal_bytes)),
                       SegmentSize::of(base::ByteCount::bytes(segment.registration.capacity)));
@@ -1228,6 +1228,16 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
 
     // Caller guarantees quiescence of users of this segment's memory.
     void unmap(SegmentNumber number) {
+        detach(number, false);
+    }
+
+    // The private rebuild owner additionally excludes namespace changes.
+    void detach_private(SegmentNumber number) {
+        detach(number, true);
+    }
+
+  private:
+    void detach(SegmentNumber number, bool release_file) {
         if (number == SegmentNumber::control()) {
             throw DatabaseRefused(Refusal::not_segment, number);
         }
@@ -1236,8 +1246,13 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             throw DatabaseRefused(Refusal::activation_changed);
         }
         std::lock_guard guard(s->cold);
+        if (release_file && (s->access != Access::rebuilding || !s->rebuild_directory ||
+                             s->recovery_prepare || s->current_replay ||
+                             availability() != Availability::rebuilding)) {
+            throw DatabaseRefused(Refusal::rebuilding, number);
+        }
         auto *segment = s->slots.segment(number);
-        if (!segment || !segment->mapping) {
+        if (!segment) {
             return;
         }
         s->slots.clear_base(number);
@@ -1247,8 +1262,32 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         segment->mapping.reset();
         segment->physically_mapped.store(false, std::memory_order_release);
         segment->allocations.reset();
+        if (release_file) {
+            segment->file.reset();
+        }
     }
 
+    // Only an unpublished private rebuild can have a detached file. Check
+    // both the physical binding and the header before using cached offsets.
+    static File reopen_header(context *s, const Segment &segment, files::FileAccess access) {
+        const auto number = segment.registration.number;
+        auto file = s->folder.open(segment.name, {access});
+        if (file.physical() != segment.physical || file.length() != s->spec.capacity.bytes()) {
+            throw DatabaseRefused(Refusal::damaged, number);
+        }
+        auto header = read_header(s, file, false, number);
+        auto kind = read_segment_header(header.kind);
+        if (header.common.file != segment.common.file || kind.number != number ||
+            kind.capacity != s->spec.capacity || kind.tier != s->spec.tier ||
+            header.layout.kind.from != segment.layout.kind.from ||
+            header.layout.kind.count != segment.layout.kind.count ||
+            header.layout.body != segment.layout.body) {
+            throw DatabaseRefused(Refusal::damaged, number);
+        }
+        return file;
+    }
+
+  public:
     generations::SegmentView create_segment(SegmentNumber number, base::ByteCount size) {
         if (!SegmentSize::allows(size) || SegmentSize::of(size) != state_->spec.capacity) {
             throw generations::SegmentRefused(generations::SegmentRefusal::invalid_size);
@@ -1490,8 +1529,20 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             // A reader can reattach an evicted tail and replace its file.
             // Pin the handle under the attachment lock, then do I/O outside.
             auto checkpoint_file = [&] {
-                std::lock_guard guard(s->cold);
-                return segment->file.pin();
+                {
+                    std::lock_guard guard(s->cold);
+                    if (segment->file) {
+                        return segment->file->pin();
+                    }
+                }
+                auto opened = reopen_header(s, *segment, files::FileAccess::read_write);
+                if (read_seal(opened.read(segment->layout.kind.from +
+                                              base::ByteCount::bytes(detail::seal_offset),
+                                          base::ByteCount::bytes(detail::seal_bytes)),
+                              s->spec.capacity)) {
+                    throw DatabaseRefused(Refusal::damaged, extent.segment);
+                }
+                return opened.pin();
             }();
             std::optional<CheckpointOrigin> opened;
             {
@@ -1647,7 +1698,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         std::lock_guard guard(s->cold);
         auto &segment = attach_locked(s, number);
         const auto seal =
-            read_seal(segment.file.read(segment.layout.kind.from +
+            read_seal(segment.file->read(segment.layout.kind.from +
                                             base::ByteCount::bytes(detail::seal_offset),
                                         base::ByteCount::bytes(detail::seal_bytes)),
                       s->spec.capacity);
@@ -1692,7 +1743,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         std::lock_guard guard(s->cold);
         auto &segment = attach_locked(s, number);
         const auto seal =
-            read_seal(segment.file.read(segment.layout.kind.from +
+            read_seal(segment.file->read(segment.layout.kind.from +
                                             base::ByteCount::bytes(detail::seal_offset),
                                         base::ByteCount::bytes(detail::seal_bytes)),
                       s->spec.capacity);
@@ -1712,6 +1763,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             throw DatabaseRefused(Refusal::read_only);
         }
         Segment *selected = nullptr;
+        bool verify_header = false;
         bool guard_only = false;
         std::optional<SealRecord> request;
         std::optional<SealRecord> durable;
@@ -1732,6 +1784,7 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 sealing_origin = segment->sealing_origin;
                 segment->job = JobPhase::working;
                 selected = segment.get();
+                verify_header = s->rebuild_directory != nullptr;
                 break;
             }
         }
@@ -1747,10 +1800,12 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             // Fresh handles make failures retryable without bypassing Files'
             // poisoned-sync rule. Identity is checked before every write.
             std::optional<File> fresh;
-            if (!s->recovery_prepare) {
+            if (verify_header && !s->recovery_prepare) {
+                fresh.emplace(reopen_header(s, *selected, files::FileAccess::read_write));
+            } else if (!s->recovery_prepare) {
                 fresh.emplace(s->folder.open(selected->name, {files::FileAccess::read_write}));
             }
-            auto &file = fresh ? *fresh : selected->file;
+            auto &file = fresh ? *fresh : selected->file.value();
             if (file.physical() != selected->physical) {
                 throw DatabaseRefused(Refusal::damaged, selected->registration.number);
             }
@@ -1839,8 +1894,13 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         s->frontier.store(detail::raw(frontier.segment()), std::memory_order_release);
         std::lock_guard guard(s->cold);
         for (const auto &segment : s->owned) {
+            std::optional<File> detached;
+            if (!segment->file) {
+                detached.emplace(reopen_header(s, *segment, files::FileAccess::read_only));
+            }
+            auto &file = detached ? *detached : *segment->file;
             auto seal =
-                read_seal(segment->file.read(segment->layout.kind.from +
+                read_seal(file.read(segment->layout.kind.from +
                                                  base::ByteCount::bytes(detail::seal_offset),
                                              base::ByteCount::bytes(detail::seal_bytes)),
                           s->spec.capacity);

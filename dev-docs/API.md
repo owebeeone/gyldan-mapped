@@ -55,6 +55,15 @@ raw addresses and references do not. `database()`, `unit()` and `standing()`
 report identity and replacement status. `pin()` privately retains backing for
 captured snapshots.
 
+`detach_private(number)` has the same quiescence requirement as `unmap`
+and also releases the segment file handle. It is available only for a
+private rebuild directory before activation. The caller holds exclusive
+authority over the unpublished working set and excludes namespace changes.
+Frozen repair and ordinary writer and reader contexts cannot use it.
+The segment retains its binding. Checkpoint and seal work can reuse the
+file through a verified temporary handle without bringing its mapping
+back. A subsequent view reattaches through normal admission.
+
 ## Capacity and allocation
 
 `prepare_segment(number)` is idempotent preparation; `prepare_through(last)`

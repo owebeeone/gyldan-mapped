@@ -175,7 +175,10 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
             const File *copy_from = nullptr;
             std::optional<base::ByteOffset> copied_end;
             if (cloned_segment) {
-                copy_from = &cloned_segment->file;
+                if (!cloned_segment->file) {
+                    throw DatabaseRefused(Refusal::damaged, number);
+                }
+                copy_from = &*cloned_segment->file;
                 layout = cloned_segment->layout;
                 copied_end = base::ByteOffset::at(detail::raw(context->spec.capacity));
             }
@@ -550,7 +553,7 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
                 retained->second.seal.generation <= state_->origin.publication_generation) {
                 continue;
             }
-            if (!image || !image->mapping) {
+            if (!image || !image->mapping || !image->file) {
                 throw DatabaseRefused(Refusal::missing, number);
             }
             const auto found = state_->known.find(number);
@@ -564,7 +567,7 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
                             throw DatabaseRefused(Refusal::damaged, number);
                         }
                         candidate.allocate(current->spec.capacity.bytes());
-                        State::copy(candidate, image->file, base::ByteOffset::zero(),
+                        State::copy(candidate, *image->file, base::ByteOffset::zero(),
                                     base::ByteOffset::at(detail::raw(current->spec.capacity)));
                         if (image->seal) {
                             candidate.sync();
@@ -576,12 +579,12 @@ template <class Traits = MappedTraits<>> class FrozenReplay {
                 }
             } else {
                 const auto kind =
-                    image->file.read(image->layout.kind.from, image->layout.kind.count);
+                    image->file->read(image->layout.kind.from, image->layout.kind.count);
                 const auto created = catalog.create_file(
                     current->spec.naming, image->common, kind,
                     [&](File &candidate, const catalog::HeaderLayout &layout) {
                         candidate.allocate(current->spec.capacity.bytes());
-                        State::copy(candidate, image->file, layout.body,
+                        State::copy(candidate, *image->file, layout.body,
                                     base::ByteOffset::at(detail::raw(current->spec.capacity)));
                         if (image->seal) {
                             candidate.sync();

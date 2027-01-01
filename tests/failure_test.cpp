@@ -644,6 +644,60 @@ TEST_F(MappedFailures, PrivateRebuildFailureCanRetryButCannotSubstituteACopy) {
 TEST_F(MappedFailures, CurrentSpacesCannotStartAPrivateRebuildDirectory) {
     auto space = Space::create_unit(folder, settings());
     EXPECT_THROW(space.private_rebuild_peer(), m::DatabaseRefused);
+    EXPECT_THROW(space.detach_private(m::SegmentNumber::first()), m::DatabaseRefused);
+}
+
+TEST_F(MappedFailures, DetachedRebuildFileStaysColdThroughCheckpointAndSeal) {
+    auto spec = settings();
+    spec.initial_availability = m::Availability::rebuilding;
+    auto owner = Space::create_unit(folder, spec);
+    owner.record_boot();
+    auto space = owner.private_rebuild_peer();
+    const auto first = m::SegmentNumber::first();
+    space.prepare_through(first.next());
+    g::HeapLock::Name name;
+    g::Writer<Space> writer(space, name, spec.capacity);
+    auto tx = writer.begin();
+    tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+    const auto frozen = tx.mark().next_free();
+    tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+    const auto *slot = space.context_handle()->slots.segment(first);
+    space.detach_private(first);
+    EXPECT_FALSE(slot->file);
+    EXPECT_EQ(space.state(first), m::MappingState::not_mapped);
+    tx.publish();
+    EXPECT_FALSE(slot->file);
+    EXPECT_EQ(space.seal_next().progress, m::SealProgress::completed);
+    EXPECT_FALSE(slot->file);
+    EXPECT_EQ(space.view(first).end(), frozen);
+    EXPECT_TRUE(slot->file);
+    EXPECT_EQ(space.check_seal(first), m::SealCheck::matches);
+}
+
+TEST_F(MappedFailures, ColdRebuildRefusesCopiedCheckpointTargetBeforeHook) {
+    auto spec = settings();
+    spec.initial_availability = m::Availability::rebuilding;
+    auto owner = Space::create_unit(folder, spec);
+    owner.record_boot();
+    auto space = owner.private_rebuild_peer();
+    const auto first = m::SegmentNumber::first();
+    space.prepare_through(first.next());
+    g::HeapLock::Name name;
+    g::Writer<Space> writer(space, name, spec.capacity);
+    auto tx = writer.begin();
+    tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+    tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+    space.detach_private(first);
+    const auto file = segment_path(first);
+    const auto saved = path / "held.bin";
+    std::filesystem::rename(file, saved);
+    std::filesystem::copy_file(saved, file);
+    bool hook = false;
+    const auto before = ObservedFile::writes.load();
+    EXPECT_THROW(tx.publish([&] { hook = true; }), m::DatabaseRefused);
+    EXPECT_FALSE(hook);
+    EXPECT_EQ(ObservedFile::writes.load(), before);
+    EXPECT_FALSE(space.context_handle()->slots.segment(first)->file);
 }
 
 TEST_F(MappedFailures, WriterRetryReusesBindingsButHasIndependentMappingsAndIndexes) {
