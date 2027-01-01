@@ -103,6 +103,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         JobPhase job = JobPhase::none;
         std::optional<SealRecord> seal;
         std::optional<SealRecord> pending;
+        // Set during preparation only for private, detached segments whose
+        // durable seal and body were independently checked for this token.
+        bool cold_verified = false;
         std::optional<CheckpointOrigin> opened_origin;
         std::optional<CheckpointOrigin> sealing_origin;
         std::optional<CheckpointOrigin> pending_opened_origin;
@@ -2165,6 +2168,40 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         }
     };
 
+  private:
+    static bool verify_detached_seal(context *s, const Segment &segment) {
+        if (segment.file || segment.mapping) {
+            return false;
+        }
+        std::optional<SealRecord> expected;
+        {
+            std::lock_guard guard(segment.seal_mutex);
+            expected = segment.seal;
+        }
+        if (!expected) {
+            return false;
+        }
+        auto file = reopen_header(s, segment, files::FileAccess::read_only);
+        const auto seal = read_seal(
+            file.read(segment.layout.kind.from + base::ByteCount::bytes(detail::seal_offset),
+                      base::ByteCount::bytes(detail::seal_bytes)),
+            s->spec.capacity);
+        if (seal != expected) {
+            throw DatabaseRefused(Refusal::damaged, segment.registration.number);
+        }
+        auto mapping = Mapping::map(file, base::Alignment::bytes(detail::slice_bytes),
+                                    files::MappingAccess::read_only);
+        const auto size = detail::raw(seal->used_end) - detail::first_object;
+        const auto bytes = base::ByteView(
+            reinterpret_cast<const std::uint8_t *>(mapping.base() + detail::first_object),
+            static_cast<std::size_t>(size));
+        if (base::Crc32c::of(bytes) != seal->checksum) {
+            throw DatabaseRefused(Refusal::damaged, segment.registration.number);
+        }
+        return true;
+    }
+
+  public:
     ActivationToken prepare_activation(const RootHead &final_head) {
         auto *s = state_.get();
         writable(s);
@@ -2193,6 +2230,10 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         {
             std::lock_guard guard(s->cold);
             for (const auto &segment : s->owned) {
+                segment->cold_verified = verify_detached_seal(s, *segment);
+                if (segment->cold_verified) {
+                    continue;
+                }
                 if (!segment->mapping) {
                     auto &attached = attach_locked(s, segment->registration.number);
                     admit(attached);
@@ -2218,6 +2259,11 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
         const auto lineage = detail::encode_lineage(token.lineage_, token.identity());
         const auto head = detail::encode_head(token.head_, token.identity().file);
         for (const auto &segment : s->owned) {
+            // Private namespace authority lasts through the readiness
+            // release. This sealed body was durable before the seal.
+            if (segment->cold_verified) {
+                continue;
+            }
             const auto sealed = segment->has_seal();
             if (sealed && segment->admitted.load(std::memory_order_acquire)) {
                 GYLDAN_LOG_DEBUG(s->logger, "mapped.durability_skipped", "file",

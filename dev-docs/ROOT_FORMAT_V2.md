@@ -111,7 +111,10 @@ Under Shared's writer/recovery authority:
    the current head and alternate activation-intent lineage through Files,
    then syncs the root. Readiness remains rebuilding. A failed barrier leaves
    the token not durable and cannot authorize activation. Existing sealed bodies
-   qualify for skipping this flush only after independent CRC admission. Their
+   qualify for skipping this flush only after independent CRC verification.
+   Use admission for attached mappings. For a detached private segment under
+   exclusive authority, preparation rechecks the binding, exact durable seal
+   and used body with a temporary read-only mapping for each token. Their
    bodies were durable before their seals were written. This avoids flushing a
    reopened read-only Windows handle; unverified bodies do not qualify, and all
    root and unsealed-tail barriers remain required.

@@ -147,6 +147,16 @@ return cases are specified in [ROOT_FORMAT_V2.md](ROOT_FORMAT_V2.md).
 Legacy `prepare_ready`/`publish_ready` wrap that preparation for first roots;
 they do not bypass predecessor proof.
 
+Keep the private rebuild namespace under exclusive authority from
+detachment through activation. For a detached segment with a durable seal,
+each preparation checks physical binding, header, exact seal and used body
+checksum through one temporary read-only mapping. Verification alone
+neither installs an address nor retains a file. A later point read still
+requires normal admission. Detached unsealed segments require reattachment
+and the ordinary durability barrier. Complete seal jobs before preparation
+to bound simultaneous mappings. A failed preparation or durability barrier
+cannot publish readiness.
+
 Sealed restart and target-only repair use `CheckpointOrigin`,
 `SegmentCertificate`, `FrozenReplay` and `PhysicalRecovery`. Their checkpoint,
 private-image, boundary-verification and same-set physical handoff contracts

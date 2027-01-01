@@ -700,6 +700,67 @@ TEST_F(MappedFailures, ColdRebuildRefusesCopiedCheckpointTargetBeforeHook) {
     EXPECT_FALSE(space.context_handle()->slots.segment(first)->file);
 }
 
+TEST_F(MappedFailures, PrivateActivationRechecksEachColdSealedBodyAndKeepsItDetached) {
+    auto spec = settings();
+    spec.initial_availability = m::Availability::rebuilding;
+    auto owner = Space::create_unit(folder, spec);
+    owner.record_boot();
+    auto space = owner.private_rebuild_peer();
+    const auto first = m::SegmentNumber::first();
+    space.prepare_through(m::SegmentNumber::at(4));
+    g::HeapLock::Name name;
+    g::Writer<Space> writer(space, name, spec.capacity);
+    auto tx = writer.begin();
+    for (unsigned i = 0; i < 4; ++i) {
+        tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+    }
+    tx.publish();
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto job = space.seal_next();
+        ASSERT_EQ(job.progress, m::SealProgress::completed);
+        space.detach_private(*job.segment);
+    }
+    const auto verify_cold = [&] {
+        for (auto n = first; n < m::SegmentNumber::at(4); n = n.next()) {
+            EXPECT_EQ(space.state(n), m::MappingState::not_mapped);
+            EXPECT_FALSE(space.context_handle()->slots.segment(n)->file);
+        }
+    };
+    const auto head = space.snapshot().head();
+    {
+        auto token = space.prepare_activation(head);
+        verify_cold();
+        ObservedFile::fail_sync = true;
+        EXPECT_THROW(space.make_candidate_durable(token), f::IoError);
+        EXPECT_EQ(space.activate(std::move(token)), Space::Activation::not_durable);
+        EXPECT_EQ(space.availability(), m::Availability::rebuilding);
+    }
+    const auto segment = space.context_handle()->slots.segment(first)->name;
+    std::filesystem::permissions(path / segment.native(), std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+    {
+        auto damaged = folder.open(segment);
+        const auto at = b::ByteOffset::at(8192);
+        const auto previous = damaged.read(at, b::ByteCount::bytes(1));
+        auto changed = previous;
+        changed.front() ^= 1;
+        damaged.write_at(at, changed);
+        damaged.sync();
+        EXPECT_THROW(space.prepare_activation(head), m::DatabaseRefused);
+        EXPECT_EQ(space.availability(), m::Availability::rebuilding);
+        verify_cold();
+        damaged.write_at(at, previous);
+        damaged.sync();
+        damaged.make_read_only();
+    }
+    auto token = space.prepare_activation(head);
+    space.make_candidate_durable(token);
+    verify_cold();
+    EXPECT_EQ(space.activate(std::move(token)), Space::Activation::ready);
+    verify_cold();
+    EXPECT_EQ(space.check_seal(first), m::SealCheck::matches);
+}
+
 TEST_F(MappedFailures, WriterRetryReusesBindingsButHasIndependentMappingsAndIndexes) {
     const auto spec = settings();
     auto source = Space::create_unit(folder, spec);
