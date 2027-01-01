@@ -1487,13 +1487,19 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
             }
             segment->pending_opened_origin.reset();
             segment->pending_sealing_origin = origin;
+            // A reader can reattach an evicted tail and replace its file.
+            // Pin the handle under the attachment lock, then do I/O outside.
+            auto checkpoint_file = [&] {
+                std::lock_guard guard(s->cold);
+                return segment->file.pin();
+            }();
             std::optional<CheckpointOrigin> opened;
             {
                 std::lock_guard seal_guard(segment->seal_mutex);
                 opened = segment->opened_origin;
             }
             if (!opened) {
-                const auto bytes = segment->file.read(
+                const auto bytes = checkpoint_file.read(
                     segment->layout.kind.from + base::ByteCount::bytes(provisional_origin_offset),
                     base::ByteCount::bytes(checkpoint_origin_bytes));
                 try {
@@ -1517,9 +1523,9 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                 // target generation to the actual published base and replaces
                 // it even when the same generation number is reused.
                 const auto bytes = encode_origin(origin);
-                segment->file.write_at(segment->layout.kind.from +
-                                           base::ByteCount::bytes(provisional_origin_offset),
-                                       bytes);
+                checkpoint_file.write_at(segment->layout.kind.from +
+                                             base::ByteCount::bytes(provisional_origin_offset),
+                                         bytes);
                 opened = origin;
             }
             segment->pending_opened_origin = std::move(opened);

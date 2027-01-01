@@ -17,7 +17,25 @@ struct ObservedFile : f::DiskFolders::folder::file {
     explicit ObservedFile(Base file) : Base(std::move(file)) {}
 
     ObservedFile(ObservedFile &&) noexcept = default;
-    ObservedFile &operator=(ObservedFile &&) noexcept = default;
+    ObservedFile &operator=(ObservedFile &&other) noexcept {
+        Base::operator=(std::move(other));
+        ++replacements;
+        return *this;
+    }
+
+    unsigned replacements = 0;
+    ObservedFile pin() const {
+        return ObservedFile(Base::pin());
+    }
+
+    inline static thread_local const std::function<void(const ObservedFile &)> *origin_read = nullptr;
+
+    auto read(b::ByteOffset at, b::ByteCount count) const {
+        if (origin_read && count == b::ByteCount::bytes(m::checkpoint_origin_bytes)) {
+            (*origin_read)(*this);
+        }
+        return Base::read(at, count);
+    }
 
     ~ObservedFile() {
         ++destructions;
@@ -204,6 +222,7 @@ class MappedFailures : public ::testing::Test {
         ObservedFile::fail_guard = false;
         ObservedFile::fail_sync = false;
         ObservedFile::after_length = nullptr;
+        ObservedFile::origin_read = nullptr;
         ObservedMapping::fail = false;
         ObservedMapping::fail_protection = false;
         ObservedFolder::fail_after_prepare = false;
@@ -387,6 +406,42 @@ TEST_F(MappedFailures, ColdIoFailurePropagatesInBothPoliciesAndWarmReadsMapNothi
     }
     EXPECT_EQ(ObservedMapping::maps.load(), maps);
     EXPECT_EQ(reader.standing(), m::Standing::current);
+}
+
+TEST_F(MappedFailures, CheckpointHandleSurvivesReaderRemappingThePreviousTail) {
+    g::HeapLock::Name name;
+    const auto first = m::SegmentNumber::first();
+    {
+        auto initial = Space::create_unit(folder, settings());
+        initial.record_boot();
+        initial.prepare_segment(first);
+        g::Writer<Space> writer(initial, name, settings().capacity);
+        auto tx = writer.begin();
+        tx.allocate(b::ByteCount::bytes(32000), b::Alignment::word());
+        tx.publish();
+    }
+    auto space = Space::open(folder, settings(), m::Access::writer);
+    space.prepare_through(first.next());
+    g::Writer<Space> writer(space, name, settings().capacity);
+    auto tx = writer.begin();
+    tx.allocate(b::ByteCount::bytes(8000), b::Alignment::word());
+    tx.allocate(b::ByteCount::bytes(50000), b::Alignment::word());
+    space.unmap(first);
+    bool observed = false;
+    const std::function<void(const ObservedFile &)> inspect = [&](const ObservedFile &file) {
+        if (!observed && file.physical() == space.context_handle()->slots.segment(first)->physical) {
+            observed = true;
+            const auto before = file.replacements;
+            auto reader = std::async(std::launch::async, [&] { return space.view(first).is_known(); });
+            EXPECT_TRUE(reader.get());
+            EXPECT_EQ(file.replacements, before);
+        }
+    };
+    ObservedFile::origin_read = &inspect;
+    tx.publish();
+    ObservedFile::origin_read = nullptr;
+    EXPECT_TRUE(observed);
+    EXPECT_EQ(space.seal_next().progress, m::SealProgress::completed);
 }
 
 TEST_F(MappedFailures, NativeGuardFailurePreservesDurableSealAndRetryWritesNoBytes) {
