@@ -1422,6 +1422,10 @@ template <class Traits = MappedTraits<>> class SegmentFiles {
                                     generations::AllocationMetadata *header) {
         auto *segment = s->slots.segment(number);
         segment->allocations.insert(offset, bytes, header);
+        if constexpr (requires { Traits::observe_allocation(number, offset, bytes); }) {
+            static_assert(noexcept(Traits::observe_allocation(number, offset, bytes)));
+            Traits::observe_allocation(number, offset, bytes);
+        }
     }
 
     static generations::AllocationMetadata *allocation_at(context *s, SegmentNumber number,
